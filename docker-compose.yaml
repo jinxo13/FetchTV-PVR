@@ -1,10 +1,7 @@
 # Credentials come from .env (ACTIVATION_CODE, PIN); only the variables listed here reach the container.
 services:
   fetchtv-pvr:
-    build:
-      context: .
-      additional_contexts:
-        pyfetchtv: ${PYFETCHTV_DIR:-../pyfetchtv}
+    build: .
     image: local/fetchtv-pvr:latest
     container_name: fetchtv-pvr
     restart: unless-stopped

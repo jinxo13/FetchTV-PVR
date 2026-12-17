@@ -26,8 +26,8 @@ See [docs/findings.md](docs/findings.md) for the testing behind this.
 
 1. Put your Fetch activation code and PIN in `.env` (see `.env.example`).
 2. Choose your channels: run the channel scan (see [Channels](#channels)), or write `data/channels.json`.
-3. Start it with Docker Compose. It expects [pyfetchtv](https://github.com/jinxo13/pyfetchtv) checked out next to
-   this repository (or set `PYFETCHTV_DIR`):
+3. Start it with Docker Compose (the build fetches [pyfetchtv](https://github.com/jinxo13/pyfetchtv) v0.7.0 from
+   GitHub):
 
    ```sh
    docker compose up -d --build
@@ -43,7 +43,9 @@ pass to containers. Without discovery (`DISCOVERY=false`), host networking is no
 
 ### Jellyfin
 
-Dashboard → Live TV → Tuner devices → add **HD Homerun**, URL `http://<host>:5004`. Then TV guide data providers →
+Dashboard → Live TV → Tuner devices → add **HD Homerun**. Jellyfin should find the tuner and list it under
+"Detected devices" when its server is on the same network; if not, enter the URL `http://<host>:5004`. (Jellyfin in
+Docker needs host networking too to hear discovery.) Then TV guide data providers →
 add **XMLTV**, file or URL `http://<host>:5004/guide.xml`. The channel numbers match, so no mapping is needed.
 
 ### Plex
@@ -148,7 +150,7 @@ ignored. The status page lists the ids in use; `data/scan-report.txt` lists the 
 
 ```sh
 python -m venv .venv && . .venv/bin/activate
-pip install -e ../pyfetchtv -e . coverage ruff
+pip install -e . coverage ruff   # pyfetchtv comes from GitHub; to work on both: pip install -e ../pyfetchtv
 python -m unittest discover -s tests -t .
 coverage run -m unittest discover -s tests -t . && coverage xml
 tools/sonar_scan.sh            # SonarQube analysis (SONAR_* settings in .env, see .env.example)
