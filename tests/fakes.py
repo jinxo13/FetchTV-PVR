@@ -1,0 +1,177 @@
+"""Fakes of pyfetchtv's client and box, and of the live-TV service, for offline tests."""
+from __future__ import annotations
+
+import asyncio
+import threading
+from types import SimpleNamespace
+from collections.abc import Callable
+
+from pyfetchtv.api.const.message_types import MessageType, MessageTypeIn
+from pyfetchtv.api.fetchtv_interface import SubscriberMessage
+from pyfetchtv.api.json_objects.channel import Channel
+
+from fetchtv_pvr.fetch import Booking
+from fetchtv_pvr.lineup import LineupChannel
+
+TERMINAL_ID = '100|AA:BB:CC:DD:EE:FF'
+FIELDS = ['id', 'title', 'start', 'end', 'synopsis_id', 'rating', 'warnings', 'flags', 'genre', 'series_link',
+          'episode_title', 'series_no', 'episode_no', 'series_id', 'program_id', 'series_crid', 'program_crid']
+
+
+def channel_json(channel_id='50000001', number=20, name='ABC TV HD', epg_id=500001, triplet='9001:100:709',
+                 **extra) -> dict:
+    data = {'id': channel_id, 'number': number, 'name': name, 'epg_id': epg_id, 'isRecordable': True,
+            'isVideo': True, 'isAudio': False, 'visible': True, 'primary': True,
+            'image': 'http://img/?image_url=x&size=110x62', 'source': {'dvb': {'triplet': triplet}}}
+    data.update(extra)
+    return data
+
+
+def channel(**kwargs) -> Channel:
+    return Channel(channel_json(**kwargs))
+
+
+def lineup_channel(number='20', name='ABC TV HD', channel_id='50000001', epg_id=500001,
+                   service_id: int | None = 709) -> LineupChannel:
+    return LineupChannel(channel_id, number, name, epg_id, service_id, '9001:100', 'http://logo', True)
+
+
+def row(program_id, title, start, end, **values) -> list:
+    data = {'id': program_id, 'title': title, 'start': start, 'end': end, 'synopsis_id': 1, 'rating': 40,
+            'warnings': '', 'flags': 0, 'genre': 'Drama', 'series_link': '', 'episode_title': '', 'series_no': '',
+            'episode_no': '', 'series_id': '', 'program_id': f'e{program_id}', 'series_crid': '',
+            'program_crid': ''}
+    data.update(values)
+    return [data[name] for name in FIELDS]
+
+
+def epg(channels: dict) -> dict:
+    return {'__meta__': {'program_fields': FIELDS}, 'synopses': {'1': 'A synopsis'}, 'channels': channels}
+
+
+def message(command: MessageTypeIn, group: MessageType = MessageType.RECORDING, **data) -> SubscriberMessage:
+    return SubscriberMessage(0, data, group, command, TERMINAL_ID)
+
+
+class FakeRecording(SimpleNamespace):
+    pass
+
+
+class FakeBox:
+    """Enough of FetchTvBox for FetchService. reply(params) decides what the box answers to a booking."""
+
+    def __init__(self, publish: Callable[[SubscriberMessage], None]):
+        self.publish = publish
+        self.label = 'Lounge'
+        self.terminal_id = TERMINAL_ID
+        self.is_in_standby = False
+        self.storage = SimpleNamespace(free_space=100.0)
+        self.dvb_channels = {'50000001': channel()}
+        self.recordings = SimpleNamespace(future={}, items={}, active=[])
+        self.booked: list = []
+        self.cancelled: list = []
+        self.deleted: list = []
+        self.refreshes = 0
+        self.next_id = 1000
+        self.reply: Callable | None = self.reply_success
+
+    def add_recording(self, recording_id, program_id, future=True, active=False):
+        recording = FakeRecording(id=recording_id, program_id=program_id, pending_delete=False,
+                                  dlna_url=f'http://box/web/{recording_id}')
+        self.recordings.items[recording_id] = recording
+        if future:
+            self.recordings.future[recording_id] = recording
+        if active:
+            self.recordings.active.append(recording_id)
+        return recording
+
+    def reply_success(self, params):
+        self.next_id += 1
+        self.add_recording(self.next_id, params.program_id, active=True)
+        return [message(MessageTypeIn.RECORD_PROGRAM_SUCCESS, id=self.next_id, program_id=params.program_id)]
+
+    def reply_failure(self, _params):
+        return [message(MessageTypeIn.RECORD_PROGRAM_FAILURE, MessageType.UNKNOWN)]
+
+    def refresh_future_recordings(self, _timeout=None):
+        self.refreshes += 1
+        return True
+
+    def record_program(self, params):
+        self.booked.append(params)
+        for reply in (self.reply(params) if self.reply else []):
+            threading.Timer(0.01, self.publish, args=(reply,)).start()
+
+    def cancel_recording(self, program_id):
+        self.cancelled.append(program_id)
+        recording = next((r for r in self.recordings.items.values() if str(r.program_id) == str(program_id)), None)
+        if recording is not None:
+            stop = message(MessageTypeIn.RECORD_PROGRAM_CANCEL, id=recording.id, program_id=program_id)
+            threading.Timer(0.01, self.publish, args=(stop,)).start()
+
+    def delete_recordings(self, ids):
+        self.deleted.extend(ids)
+
+
+class FakeClient:
+    """Enough of pyfetchtv's FetchTV for FetchService"""
+
+    def __init__(self, login_ok=True, boxes=1, guide=None):
+        self.login_ok = login_ok
+        self.login_error = None if login_ok else 'INVALID'
+        self.subscribers = {}
+        self.box = FakeBox(self.publish)
+        self._boxes = {f'{TERMINAL_ID}{i or ""}': self.box for i in range(boxes)}
+        self.epg = guide if guide is not None else epg({})
+        self.epg_regions = {'10': SimpleNamespace(state='SA', location='Adelaide'),
+                            '28': SimpleNamespace(state='NSW', location='Sydney')}
+        self.is_connected = True
+        self.closed = False
+
+    def add_subscriber(self, name, callback):
+        self.subscribers[name] = callback
+
+    def publish(self, msg):
+        for callback in list(self.subscribers.values()):
+            callback(msg)
+
+    def login(self, _code, _pin):
+        return self.login_ok
+
+    def get_boxes(self):
+        return dict(self._boxes) if self.login_ok else {}
+
+    def close(self):
+        self.closed = True
+
+
+class FakeFetch:
+    """Enough of FetchService for LiveChannel/LiveManager: bookings point at a test HTTP server"""
+
+    def __init__(self, guide, url_for: Callable[[int], str]):
+        self._guide = guide
+        self.url_for = url_for
+        self.booked: list = []
+        self.released: list = []
+        self.fail_next = 0
+        self._stopped: dict[int, asyncio.Event] = {}
+        self._next_id = 0
+
+    def guide(self):
+        return self._guide
+
+    async def book(self, channel, programme):
+        if self.fail_next:
+            self.fail_next -= 1
+            from fetchtv_pvr.fetch import BookingFailed
+            raise BookingFailed('no tuner')
+        self._next_id += 1
+        booking = Booking(self._next_id, str(programme.program_id), self.url_for(self._next_id), owned=True)
+        self.booked.append((programme.title, booking))
+        return booking
+
+    async def release(self, bookings):
+        self.released.extend(b.recording_id for b in bookings if b.owned)
+
+    def stopped_event(self, recording_id):
+        return self._stopped.setdefault(int(recording_id), asyncio.Event())

@@ -1,0 +1,406 @@
+"""Live TV: record the programme on now and stream the growing recording, chaining to the next programme.
+
+One LiveChannel per channel is shared by all its viewers. When the last viewer leaves, the channel stops after
+a short grace period, and the recordings it made are cancelled and deleted.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from pathlib import Path
+
+import aiohttp
+from pyfetchtv.api.json_objects.epg import Program
+
+from fetchtv_pvr.fetch import Booking, BookingFailed, FetchService, now_ms
+from fetchtv_pvr.lineup import LineupChannel
+from fetchtv_pvr.ts import (PACKET_SIZE, PAT_PID, ContinuityRestamper, PacketAligner, PatRewriter, PcrJoiner,
+                            packet_pid)
+
+logger = logging.getLogger(__name__)
+
+CHUNK_SIZE = 64 * 1024
+VIEWER_QUEUE_CHUNKS = 256  # about 16 MB per viewer before a slow viewer is dropped
+PLAYABLE_TIMEOUT = 45.0  # a new recording's URL returns 404 for a few seconds
+READ_TIMEOUT = 30.0
+NEXT_LEAD_MS = 120_000  # book the next programme this long before it starts
+STOP_RACE_SECONDS = 3.0  # the end of a file and the box's stop event can arrive in either order
+STOPPED_DRAIN_SECONDS = 2.0  # once a recording has stopped, wait this long for its last data
+RETRY_SECONDS = 15.0
+NEXT_BOOKING_GRACE = 60.0  # how long viewers wait for the next programme once the current one has ended
+
+
+class LiveError(RuntimeError):
+    pass
+
+
+class NoProgramme(LiveError):
+    pass
+
+
+class _NotPlayableYet(Exception):
+    """A new recording's URL returns 404 for its first few seconds"""
+
+
+class TunersBusy(LiveError):
+    pass
+
+
+class Viewer:
+    """One client's stream: whole packets, starting at a PAT"""
+
+    def __init__(self):
+        self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(VIEWER_QUEUE_CHUNKS)
+        self.started = False
+        self.closed = False
+
+    def offer(self, packets: bytes, pat_offset: int | None) -> bool:
+        """Queue packets; False if the viewer is too slow and has been closed"""
+        if self.closed:
+            return False
+        if not self.started:
+            if pat_offset is None:
+                return True
+            packets = packets[pat_offset:]
+            self.started = True
+        try:
+            self.queue.put_nowait(packets)
+        except asyncio.QueueFull:
+            self.close()
+            return False
+        return True
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        while True:  # make room for the end marker
+            try:
+                self.queue.put_nowait(None)
+                return
+            except asyncio.QueueFull:
+                self.queue.get_nowait()
+
+    async def chunks(self):
+        while True:
+            chunk = await self.queue.get()
+            if chunk is None:
+                return
+            yield chunk
+
+
+def first_pat_offset(packets: bytes) -> int | None:
+    for offset in range(0, len(packets) - PACKET_SIZE + 1, PACKET_SIZE):
+        if packet_pid(packets[offset:offset + 3]) == PAT_PID:
+            return offset
+    return None
+
+
+class _Output:
+    """What is done to a channel's packets before viewers get them"""
+
+    def __init__(self, rewriter: PatRewriter, joiner: PcrJoiner, restamper: ContinuityRestamper):
+        self._rewriter = rewriter
+        self._joiner = joiner
+        self._restamper = restamper
+
+    def start_join(self) -> None:
+        self._joiner.start_join()
+        self._restamper.start_join()
+
+    def process(self, packets: bytes) -> bytes:
+        return self._restamper.process(self._joiner.filter(self._rewriter.process(packets)))
+
+
+async def _next_chunk(content: aiohttp.StreamReader, stopped: asyncio.Event) -> bytes:
+    """
+    The next data of a recording, or b'' at its end. The box can leave the connection open for a while after a
+    recording stops, so once it has stopped, data that does not come within STOPPED_DRAIN_SECONDS is not waited for.
+    """
+    read = asyncio.ensure_future(content.read(CHUNK_SIZE))
+    stop = asyncio.ensure_future(stopped.wait())
+    try:
+        done, _ = await asyncio.wait({read, stop}, timeout=READ_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
+        if read in done:
+            return read.result()
+        if not stopped.is_set():
+            raise TimeoutError('No data from the recording')
+        try:
+            return await asyncio.wait_for(read, STOPPED_DRAIN_SECONDS)
+        except TimeoutError:
+            return b''
+    finally:
+        for task in (read, stop):  # never leave a read running when this returns or is cancelled
+            task.cancel()
+
+
+class LiveChannel:
+    def __init__(self, manager: LiveManager, channel: LineupChannel):
+        self.channel = channel
+        self._manager = manager
+        self._fetch = manager.fetch
+        self._viewers: set[Viewer] = set()
+        self._bookings: list[Booking] = []
+        self._task: asyncio.Task | None = None
+        self._idle_timer: asyncio.TimerHandle | None = None
+        self.programme: Program | None = None
+        self.started_at = time.time()
+        self.bytes_sent = 0
+
+    @property
+    def viewer_count(self) -> int:
+        return len(self._viewers)
+
+    async def start(self) -> None:
+        guide = self._fetch.guide()
+        programme = guide.at(self.channel.epg_id, now_ms()) if guide else None
+        if programme is None:
+            raise NoProgramme(f'No programme in the guide for {self.channel.name} now')
+        booking = await self._book(programme)
+        self._task = asyncio.create_task(self._run(programme, booking), name=f'live {self.channel.number}')
+
+    def add_viewer(self) -> Viewer:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+        viewer = Viewer()
+        self._viewers.add(viewer)
+        return viewer
+
+    def remove_viewer(self, viewer: Viewer) -> None:
+        viewer.close()
+        self._viewers.discard(viewer)
+        if not self._viewers and self._idle_timer is None:
+            delay = self._manager.idle_seconds
+            self._idle_timer = asyncio.get_running_loop().call_later(
+                delay, lambda: self._manager.background(self._manager.stop(self)))
+
+    async def stop(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+        for viewer in self._viewers:
+            viewer.close()
+        self._viewers.clear()
+        await self._release(self._bookings)
+
+    # ---- recordings ----
+    async def _book(self, programme: Program) -> Booking:
+        booking = await self._fetch.book(self.channel, programme)
+        self._bookings.append(booking)
+        self._manager.track(booking)
+        return booking
+
+    async def _release(self, bookings: list[Booking]) -> None:
+        bookings = list(bookings)
+        try:
+            await self._fetch.release(bookings)
+        finally:
+            for booking in bookings:
+                if booking in self._bookings:
+                    self._bookings.remove(booking)
+                self._manager.untrack(booking)
+
+    async def _book_next(self, programme: Program) -> tuple[Program, Booking]:
+        """Book the programme after this one shortly before it starts, retrying while tuners are busy"""
+        guide = self._fetch.guide()
+        following = guide.after(self.channel.epg_id, programme) if guide else None
+        start = following.start if following else programme.end
+        await asyncio.sleep(max(0.0, (start - NEXT_LEAD_MS - now_ms()) / 1000))
+        while True:
+            if following is None:  # the guide ran out: take whatever is on when this one ends
+                guide = self._fetch.guide()
+                following = guide.at(self.channel.epg_id, max(now_ms(), programme.end)) if guide else None
+            if following is not None:
+                try:
+                    return following, await self._book(following)
+                except BookingFailed as error:
+                    logger.warning('%s; retrying', error)
+            await asyncio.sleep(RETRY_SECONDS)
+
+    # ---- streaming ----
+    async def _run(self, programme: Program, booking: Booking) -> None:
+        output = _Output(PatRewriter(self.channel.service_id), PcrJoiner(), ContinuityRestamper())
+        next_task: asyncio.Task | None = None
+        try:
+            while True:
+                self.programme = programme
+                next_task = asyncio.create_task(self._book_next(programme))
+                await self._stream(booking, output)
+                try:
+                    programme, next_booking = await asyncio.wait_for(next_task, NEXT_BOOKING_GRACE)
+                except TimeoutError:
+                    raise LiveError(f'Could not record the next programme on {self.channel.name}') from None
+                finished, booking = booking, next_booking
+                output.start_join()
+                self._manager.background(self._release([finished]))  # it has stopped: free its disk space
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception('Live TV on %s stopped', self.channel.name)
+            self._manager.background(self._manager.stop(self))
+        finally:
+            if next_task is not None:
+                next_task.cancel()
+
+    async def _stream(self, booking: Booking, output: _Output) -> None:
+        """Send a recording from the start until it has stopped and been read to the end"""
+        aligner = PacketAligner()
+
+        def send(chunk: bytes) -> None:
+            packets = aligner.feed(chunk)
+            if packets:
+                self._publish(output.process(packets))
+
+        offset = 0
+        playable_deadline = time.monotonic() + PLAYABLE_TIMEOUT
+        stopped = self._fetch.stopped_event(booking.recording_id)
+        while True:
+            try:
+                offset = await self._read(booking, offset, send, stopped)
+            except _NotPlayableYet:
+                if time.monotonic() >= playable_deadline:
+                    raise LiveError(f'Recording {booking.recording_id} never became playable') from None
+                await asyncio.sleep(0.5)
+                continue
+            if await self._finished(stopped):
+                logger.info('Recording %s ended after %d bytes', booking.recording_id, offset)
+                return
+            logger.info('Recording %s ended early at %d bytes; continuing', booking.recording_id, offset)
+            await asyncio.sleep(1)
+
+    async def _read(self, booking: Booking, offset: int, send, stopped: asyncio.Event) -> int:
+        """Read the recording from offset until the connection ends; returns the new offset"""
+        headers = {'Range': f'bytes={offset}-'} if offset else {}
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=10)
+        try:
+            async with self._manager.http.get(booking.url, headers=headers, timeout=timeout) as response:
+                if response.status == 404 and offset == 0:
+                    raise _NotPlayableYet
+                if response.status not in (200, 206):
+                    raise LiveError(f'Recording {booking.recording_id} returned HTTP {response.status}')
+                while chunk := await _next_chunk(response.content, stopped):
+                    offset += len(chunk)
+                    send(chunk)
+        except (TimeoutError, aiohttp.ClientError) as error:
+            logger.info('Reading recording %s at %d: %s', booking.recording_id, offset, error or type(error))
+        return offset
+
+    @staticmethod
+    async def _finished(stopped: asyncio.Event) -> bool:
+        try:
+            await asyncio.wait_for(stopped.wait(), STOP_RACE_SECONDS)
+        except TimeoutError:
+            return False
+        return True
+
+    def _publish(self, packets: bytes) -> None:
+        if not packets:
+            return
+        self.bytes_sent += len(packets)
+        pat_offset = first_pat_offset(packets) if any(not v.started for v in self._viewers) else None
+        too_slow = [viewer for viewer in self._viewers if not viewer.offer(packets, pat_offset)]
+        for viewer in too_slow:
+            logger.warning('A viewer of %s fell too far behind and was disconnected', self.channel.name)
+            self._viewers.discard(viewer)
+
+
+class LiveManager:
+    """Starts, shares and stops live channels within the tuner limit"""
+
+    def __init__(self, fetch: FetchService, tuner_count: int, idle_seconds: int, state_file: Path):
+        self.fetch = fetch
+        self.tuner_count = tuner_count
+        self.idle_seconds = idle_seconds
+        self._state_file = state_file
+        self._channels: dict[str, LiveChannel] = {}
+        self._starting: dict[str, asyncio.Future] = {}
+        self._owned: dict[int, Booking] = {}  # recordings made here, saved so a crash does not leave them
+        self._tasks: set[asyncio.Task] = set()
+        self.http: aiohttp.ClientSession | None = None
+
+    def background(self, coroutine) -> asyncio.Task:
+        """Run a coroutine without waiting for it, keeping a reference until it is done"""
+        task = asyncio.ensure_future(coroutine)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def open(self) -> None:
+        self.http = aiohttp.ClientSession(auto_decompress=False)
+        await self._release_leftovers()
+
+    async def close(self) -> None:
+        while self._channels:
+            await self.stop(next(iter(self._channels.values())))
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self.http is not None:
+            await self.http.close()
+
+    @property
+    def channels(self) -> list[LiveChannel]:
+        return list(self._channels.values())
+
+    async def watch(self, channel: LineupChannel) -> tuple[LiveChannel, Viewer]:
+        """A viewer of a channel, starting the channel if needed"""
+        live = self._channels.get(channel.channel_id)
+        if live is None:
+            pending = self._starting.get(channel.channel_id)
+            if pending is None:
+                pending = asyncio.ensure_future(self._start(channel))
+                self._starting[channel.channel_id] = pending
+                pending.add_done_callback(lambda _: self._starting.pop(channel.channel_id, None))
+            live = await asyncio.shield(pending)
+        return live, live.add_viewer()
+
+    async def _start(self, channel: LineupChannel) -> LiveChannel:
+        if len(self._channels) + len(self._starting) > self.tuner_count:
+            raise TunersBusy(f'All {self.tuner_count} tuners are in use')
+        live = LiveChannel(self, channel)
+        await live.start()
+        self._channels[channel.channel_id] = live
+        return live
+
+    async def stop(self, live: LiveChannel) -> None:
+        if self._channels.get(live.channel.channel_id) is live:
+            del self._channels[live.channel.channel_id]
+            logger.info('Stopping live TV on %s', live.channel.name)
+        await live.stop()
+
+    # ---- recordings left behind by a crash ----
+    def track(self, booking: Booking) -> None:
+        if booking.owned:
+            self._owned[booking.recording_id] = booking
+            self.save_state()
+
+    def untrack(self, booking: Booking) -> None:
+        if self._owned.pop(booking.recording_id, None) is not None:
+            self.save_state()
+
+    def save_state(self) -> None:
+        owned = [{'recording_id': b.recording_id, 'program_id': b.program_id} for b in self._owned.values()]
+        self._state_file.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self._state_file.with_suffix('.tmp')
+        temporary.write_text(json.dumps({'recordings': owned}), encoding='utf-8')
+        os.replace(temporary, self._state_file)
+
+    async def _release_leftovers(self) -> None:
+        try:
+            state = json.loads(self._state_file.read_text(encoding='utf-8'))
+            leftovers = [Booking(int(r['recording_id']), str(r['program_id']), '', owned=True)
+                         for r in state.get('recordings', [])]
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.warning('Ignoring unreadable %s', self._state_file)
+            return
+        if leftovers:
+            logger.info('Removing %d recordings left by a previous run', len(leftovers))
+            await self.fetch.release(leftovers)
+        self.save_state()

@@ -1,0 +1,100 @@
+"""Settings from environment variables."""
+from __future__ import annotations
+
+import ipaddress
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+from collections.abc import Mapping
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def _bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = env.get(name, '').strip().lower()
+    if not raw:
+        return default
+    if raw in ('1', 'true', 'yes', 'on'):
+        return True
+    if raw in ('0', 'false', 'no', 'off'):
+        return False
+    raise ConfigError(f'{name} must be true or false, not {raw!r}')
+
+
+def _networks(env: Mapping[str, str], name: str) -> tuple:
+    try:
+        return tuple(ipaddress.ip_network(item.strip(), strict=False)
+                     for item in env.get(name, '').split(',') if item.strip())
+    except ValueError as error:
+        raise ConfigError(f'{name} must be addresses or networks such as 172.16.0.0/12: {error}') from None
+
+
+def _int(env: Mapping[str, str], name: str, default: int, minimum: int = 0) -> int:
+    raw = env.get(name, '').strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f'{name} must be a whole number, not {raw!r}') from None
+    if value < minimum:
+        raise ConfigError(f'{name} must be at least {minimum}')
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    activation_code: str = field(repr=False)
+    pin: str = field(repr=False)
+    # Listens on every interface: clients on the local network find it like a real HDHomeRun
+    host: str = '0.0.0.0'  # noqa: S104
+    port: int = 5004
+    base_url: str | None = None  # e.g. http://192.168.1.10:5004; default: from each request's Host
+    data_dir: Path = Path('data')
+    tuner_count: int = 2
+    idle_seconds: int = 20
+    friendly_name: str = 'FetchTV PVR'
+    terminal_id: str | None = None  # which box, if the account has several
+    timezone: str = 'Australia/Sydney'
+    log_level: str = 'INFO'
+    discovery: bool = True  # answer HDHomeRun discovery on UDP port 65001
+    # Reverse proxies (e.g. Caddy) whose X-Forwarded-Proto/-Host headers are believed
+    trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
+
+    @property
+    def channels_file(self) -> Path:
+        return self.data_dir / 'channels.json'
+
+    @property
+    def state_file(self) -> Path:
+        return self.data_dir / 'state.json'
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+        env = os.environ if env is None else env
+        code = env.get('ACTIVATION_CODE', '').strip()
+        pin = env.get('PIN', '').strip()
+        if not code or not pin:
+            raise ConfigError('ACTIVATION_CODE and PIN must be set')
+        base_url = env.get('BASE_URL', '').strip().rstrip('/') or None
+        if base_url and urlsplit(base_url).scheme not in ('http', 'https'):
+            raise ConfigError('BASE_URL must start with http:// or https://')
+        return cls(
+            activation_code=code,
+            pin=pin,
+            host=env.get('HOST', cls.host).strip() or cls.host,
+            port=_int(env, 'PORT', cls.port, minimum=1),
+            base_url=base_url,
+            data_dir=Path(env.get('DATA_DIR', '').strip() or cls.data_dir),
+            tuner_count=_int(env, 'TUNER_COUNT', cls.tuner_count, minimum=1),
+            idle_seconds=_int(env, 'IDLE_SECONDS', cls.idle_seconds),
+            friendly_name=env.get('FRIENDLY_NAME', '').strip() or cls.friendly_name,
+            terminal_id=env.get('TERMINAL_ID', '').strip() or None,
+            timezone=env.get('TZ', '').strip() or cls.timezone,
+            log_level=(env.get('LOG_LEVEL', '').strip() or cls.log_level).upper(),
+            discovery=_bool(env, 'DISCOVERY', cls.discovery),
+            trusted_proxies=_networks(env, 'TRUSTED_PROXIES'),
+        )

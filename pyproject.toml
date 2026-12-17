@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fetchtv-pvr"
+dynamic = ["version"]
+description = "Makes a Fetch TV box look like an HDHomeRun tuner with an XMLTV guide"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Hamish McNeish"}]
+dependencies = [
+    "pyfetchtv>=0.6",
+    "aiohttp>=3.10,<4",
+    "tzdata>=2024.1",
+]
+
+[project.scripts]
+fetchtv-pvr = "fetchtv_pvr.__main__:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "fetchtv_pvr.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["fetchtv_pvr*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "S", "UP", "SIM", "ASYNC", "RUF", "C90"]
+ignore = ["RUF012"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]
+
+[tool.coverage.run]
+branch = true
+source = ["fetchtv_pvr"]
