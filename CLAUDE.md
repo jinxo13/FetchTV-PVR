@@ -26,7 +26,7 @@ which is git-ignored; read it too if it exists.
 ## Commands
 
 ```sh
-PYTHONPATH=../pyfetchtv python -m unittest discover -s tests -t .     # tests (needs aiohttp, tzdata)
+python -m unittest discover -s tests -t .                             # tests (after pip install -e .)
 ruff check fetchtv_pvr tests                                          # lint (config in pyproject.toml)
 coverage run -m unittest discover -s tests -t . && coverage xml && tools/sonar_scan.sh   # Sonar
 docker compose up -d --build                                          # deploy (port 5004)
@@ -34,8 +34,9 @@ docker compose up -d --build                                          # deploy (
 
 ## Related repos (local checkouts under `~/git`)
 
-- `pyfetchtv`: Fetch cloud API and websocket control library, built into the image from `../pyfetchtv`.
-  Fixes listed under "pyfetchtv changes needed" in the findings are made there, with offline tests.
+- `pyfetchtv`: Fetch cloud API and websocket control library. The image and `pip install` take the GitHub
+  release pinned in `pyproject.toml` (v0.7.0). Fixes listed under "pyfetchtv changes needed" in the findings
+  are made in the local checkout, with offline tests, released with a new tag, then the pin is raised.
 - `FetchTV-Helpers`: UPnP/DLNA download of recordings.
 - `FetchTVWeb`: the current Flask UI, to be replaced by this project's web UI.
 
