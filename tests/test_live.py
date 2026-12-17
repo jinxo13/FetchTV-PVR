@@ -1,0 +1,278 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from fetchtv_pvr import live
+from fetchtv_pvr.fetch import now_ms
+from fetchtv_pvr.guide import Guide
+from fetchtv_pvr.live import LiveError, LiveManager, NoProgramme, TunersBusy, Viewer, first_pat_offset
+from fetchtv_pvr.ts import PACKET_SIZE, Pat, iter_packets, packet_pid, read_pcr
+from tests.fakes import FakeFetch, epg, lineup_channel, row
+from tests.tsdata import MULTIPLEX_PAT, packet, pat_packet, pcr_packet
+
+MINUTE = 60_000
+
+
+def stream_of(*parts: bytes) -> bytes:
+    return b''.join(parts)
+
+
+class FakeBoxServer:
+    """Serves recordings like the box's DLNA server: 404 until playable, Range requests, early ends"""
+
+    def __init__(self):
+        self.files: dict[int, bytes] = {}
+        self.not_found: dict[int, int] = {}  # 404s to send before the file is playable
+        self.cut_at: dict[int, int] = {}  # end the first response early at this byte
+        self.hold_open: set[int] = set()  # keep the connection open after the data, as the box can
+        self.requests: list[tuple[int, str]] = []
+        app = web.Application()
+        app.router.add_get('/rec/{id}.mpg', self.handle)
+        self.server = TestServer(app)
+
+    async def handle(self, request: web.Request) -> web.StreamResponse:
+        recording_id = int(request.match_info['id'])
+        self.requests.append((recording_id, request.headers.get('Range', '')))
+        if self.not_found.get(recording_id, 0) > 0:
+            self.not_found[recording_id] -= 1
+            return web.Response(status=404)
+        data = self.files.get(recording_id, b'')
+        start = int(request.headers['Range'][6:-1]) if 'Range' in request.headers else 0
+        end = self.cut_at.pop(recording_id, len(data)) if not start else len(data)
+        response = web.StreamResponse(status=206 if start else 200)
+        await response.prepare(request)
+        await response.write(data[start:end])
+        if recording_id in self.hold_open:
+            await asyncio.sleep(30)
+        return response
+
+    def url(self, recording_id: int) -> str:
+        return str(self.server.make_url(f'/rec/{recording_id}.mpg'))
+
+
+def two_programme_guide(first_end_ms: int) -> Guide:
+    return Guide(epg({'500001': [row(1, 'First', now_ms() - MINUTE, first_end_ms),
+                                 row(2, 'Second', first_end_ms, first_end_ms + 60 * MINUTE)]}))
+
+
+async def collect(viewer: Viewer, until_bytes: int, seconds: float = 5.0) -> bytes:
+    received = b''
+
+    async def read():
+        nonlocal received
+        async for chunk in viewer.chunks():
+            received += chunk
+            if len(received) >= until_bytes:
+                return
+    await asyncio.wait_for(read(), seconds)
+    return received
+
+
+class LiveTestCase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.box = FakeBoxServer()
+        await self.box.server.start_server()
+        self.folder = tempfile.TemporaryDirectory()
+        self.state_file = Path(self.folder.name) / 'state.json'
+        self.fetch = FakeFetch(two_programme_guide(now_ms() + 10 * MINUTE), self.box.url)
+        self.manager = LiveManager(self.fetch, tuner_count=2, idle_seconds=0, state_file=self.state_file)
+        await self.manager.open()
+        for name, value in (('STOP_RACE_SECONDS', 0.05), ('RETRY_SECONDS', 0.05)):
+            patcher = patch.object(live, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def asyncTearDown(self):
+        await self.manager.close()
+        await self.box.server.close()
+        self.folder.cleanup()
+
+
+class StreamTests(LiveTestCase):
+    async def test_viewer_gets_the_rewritten_stream_from_a_pat(self):
+        self.box.not_found[1] = 2
+        self.box.files[1] = stream_of(packet(515, b'before'), pat_packet(MULTIPLEX_PAT), packet(515, b'video'))
+        channel, viewer = await self.manager.watch(lineup_channel())
+        received = await collect(viewer, 2 * PACKET_SIZE)
+        self.assertEqual(Pat.parse(received[:PACKET_SIZE]).programs, [(709, 263)])
+        self.assertEqual(received[PACKET_SIZE:], packet(515, b'video'))
+        self.assertEqual(channel.programme.title, 'First')
+        self.assertEqual(json.loads(self.state_file.read_text())['recordings'],
+                         [{'recording_id': 1, 'program_id': '1'}])
+        self.assertEqual([r for r in self.box.requests if r[0] == 1][:3], [(1, ''), (1, ''), (1, '')])
+
+    async def test_early_end_resumes_with_a_range_request(self):
+        data = stream_of(pat_packet(MULTIPLEX_PAT), *(packet(515, bytes([i])) for i in range(10)))
+        self.box.files[1] = data
+        self.box.cut_at[1] = 5 * PACKET_SIZE + 17  # not on a packet boundary
+        _, viewer = await self.manager.watch(lineup_channel())
+        received = await collect(viewer, len(data))
+        self.assertEqual(received[PACKET_SIZE:], data[PACKET_SIZE:])
+        self.assertIn((1, f'bytes={5 * PACKET_SIZE + 17}-'), self.box.requests)
+
+    async def test_next_programme_is_joined_by_pcr(self):
+        self.fetch._guide = two_programme_guide(now_ms() + 1000)  # the next one is due: book it at once
+        self.box.files[1] = stream_of(pat_packet(MULTIPLEX_PAT), pcr_packet(2310, 1000), packet(515, b'one'),
+                                      pcr_packet(2310, 2000))
+        self.box.files[2] = stream_of(pat_packet(MULTIPLEX_PAT), pcr_packet(2310, 1500), packet(515, b'overlap'),
+                                      pcr_packet(2310, 2500), packet(515, b'two'))
+        channel, viewer = await self.manager.watch(lineup_channel())
+        first = await collect(viewer, 4 * PACKET_SIZE)
+        self.assertEqual(read_pcr(first[-PACKET_SIZE:]), 2000)
+        self.fetch.stopped_event(1).set()
+        second = await collect(viewer, 2 * PACKET_SIZE)
+        self.assertEqual(read_pcr(second[:PACKET_SIZE]), 2500)
+        self.assertEqual(second[PACKET_SIZE:], packet(515, b'two', continuity=1))  # follows on from 'one'
+        self.assertEqual([title for title, _ in self.fetch.booked], ['First', 'Second'])
+        self.assertEqual(channel.programme.title, 'Second')
+        for _ in range(50):
+            if self.fetch.released:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(self.fetch.released, [1])  # the finished recording is deleted straight away
+
+    async def test_connection_held_open_after_the_recording_stops(self):
+        self.fetch._guide = two_programme_guide(now_ms() + 1000)
+        self.box.files[1] = stream_of(pat_packet(MULTIPLEX_PAT), pcr_packet(2310, 1000))
+        self.box.hold_open.add(1)
+        self.box.files[2] = stream_of(pat_packet(MULTIPLEX_PAT), pcr_packet(2310, 2000), packet(515, b'two'))
+        _, viewer = await self.manager.watch(lineup_channel())
+        await collect(viewer, 2 * PACKET_SIZE)
+        self.fetch.stopped_event(1).set()
+        with patch.object(live, 'STOPPED_DRAIN_SECONDS', 0.1):
+            second = await collect(viewer, 2 * PACKET_SIZE, seconds=2)
+        self.assertEqual(read_pcr(second[:PACKET_SIZE]), 2000)
+
+    async def test_a_silent_connection_is_reopened(self):
+        self.box.files[1] = pat_packet(MULTIPLEX_PAT)
+        self.box.hold_open.add(1)
+        with patch.object(live, 'READ_TIMEOUT', 0.1):
+            _, viewer = await self.manager.watch(lineup_channel())
+            await collect(viewer, PACKET_SIZE)
+            for _ in range(100):
+                if any(header for recording, header in self.box.requests if recording == 1):
+                    break
+                await asyncio.sleep(0.02)
+        self.assertIn((1, f'bytes={PACKET_SIZE}-'), self.box.requests)
+
+    async def test_next_booking_retries_then_gives_up(self):
+        self.fetch._guide = two_programme_guide(now_ms() + 1000)
+        self.box.files[1] = pat_packet(MULTIPLEX_PAT)
+        self.fetch.stopped_event(1).set()
+        self.fetch.fail_next = 0
+        _, viewer = await self.manager.watch(lineup_channel())
+        self.fetch.fail_next = 1000
+        with patch.object(live, 'NEXT_BOOKING_GRACE', 0.2), self.assertLogs('fetchtv_pvr.live', 'ERROR'):
+            received = await collect(viewer, 10 ** 9, seconds=5)
+        self.assertEqual(Pat.parse(received[:PACKET_SIZE]).programs, [(709, 263)])  # then the stream ended
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.manager.channels, [])
+        self.assertEqual(self.fetch.released, [1])
+
+    async def test_http_error_stops_the_channel(self):
+        self.box.not_found[1] = 1000
+        with patch.object(live, 'PLAYABLE_TIMEOUT', 0.1), self.assertLogs('fetchtv_pvr.live', 'ERROR'):
+            _, viewer = await self.manager.watch(lineup_channel())
+            self.assertEqual(await collect(viewer, 1), b'')
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.manager.channels, [])
+
+
+class ManagerTests(LiveTestCase):
+    async def test_viewers_share_a_channel_and_it_stops_when_idle(self):
+        self.box.files[1] = pat_packet(MULTIPLEX_PAT) * 3
+        first, second = await asyncio.gather(self.manager.watch(lineup_channel()),
+                                             self.manager.watch(lineup_channel()))
+        self.assertIs(first[0], second[0])
+        self.assertEqual(first[0].viewer_count, 2)
+        self.assertEqual(len(self.fetch.booked), 1)
+        first[0].remove_viewer(first[1])
+        self.assertEqual(self.manager.channels, [first[0]])
+        first[0].remove_viewer(second[1])
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.manager.channels, [])
+        self.assertEqual(self.fetch.released, [1])
+        self.assertEqual(json.loads(self.state_file.read_text())['recordings'], [])
+
+    async def test_a_returning_viewer_cancels_the_idle_stop(self):
+        self.manager.idle_seconds = 0.2
+        self.box.files[1] = pat_packet(MULTIPLEX_PAT)
+        channel, viewer = await self.manager.watch(lineup_channel())
+        channel.remove_viewer(viewer)
+        again, _ = await self.manager.watch(lineup_channel())
+        await asyncio.sleep(0.3)
+        self.assertIs(again, channel)
+        self.assertEqual(self.manager.channels, [channel])
+
+    async def test_tuner_limit(self):
+        self.manager.tuner_count = 1
+        await self.manager.watch(lineup_channel())
+        with self.assertRaises(TunersBusy):
+            await self.manager.watch(lineup_channel(number='30', channel_id='other'))
+
+    async def test_no_programme_in_the_guide(self):
+        self.fetch._guide = Guide(epg({}))
+        with self.assertRaises(NoProgramme):
+            await self.manager.watch(lineup_channel())
+        self.fetch._guide = None
+        with self.assertRaises(NoProgramme):
+            await self.manager.watch(lineup_channel())
+        self.assertEqual(self.manager.channels, [])
+
+    async def test_leftover_recordings_are_released_at_start(self):
+        self.state_file.write_text(json.dumps({'recordings': [{'recording_id': 9, 'program_id': '3'}]}))
+        manager = LiveManager(self.fetch, 2, 0, self.state_file)
+        await manager.open()
+        await manager.close()
+        self.assertEqual(self.fetch.released, [9])
+        self.assertEqual(json.loads(self.state_file.read_text())['recordings'], [])
+
+    async def test_unreadable_state_is_ignored(self):
+        self.state_file.write_text('{not json')
+        manager = LiveManager(self.fetch, 2, 0, self.state_file)
+        with self.assertLogs('fetchtv_pvr.live', 'WARNING'):
+            await manager.open()
+        await manager.close()
+        self.assertEqual(self.fetch.released, [])
+
+
+class ViewerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_starts_at_a_pat(self):
+        viewer = Viewer()
+        self.assertTrue(viewer.offer(packet(515), None))
+        self.assertTrue(viewer.queue.empty())
+        data = packet(515) + pat_packet(MULTIPLEX_PAT)
+        viewer.offer(data, first_pat_offset(data))
+        self.assertEqual(viewer.queue.get_nowait(), pat_packet(MULTIPLEX_PAT))
+        viewer.offer(packet(1), None)
+        self.assertEqual(viewer.queue.get_nowait(), packet(1))
+
+    async def test_slow_viewer_is_closed(self):
+        with patch.object(live, 'VIEWER_QUEUE_CHUNKS', 2):
+            viewer = Viewer()
+        viewer.started = True
+        self.assertTrue(viewer.offer(b'a', None))
+        self.assertTrue(viewer.offer(b'b', None))
+        self.assertFalse(viewer.offer(b'c', None))
+        self.assertTrue(viewer.closed)
+        self.assertFalse(viewer.offer(b'd', None))
+        self.assertEqual([chunk async for chunk in viewer.chunks()], [b'b'])
+        viewer.close()  # closing twice is harmless
+
+    async def test_first_pat_offset(self):
+        self.assertIsNone(first_pat_offset(packet(515) * 2))
+        self.assertEqual(first_pat_offset(packet(515) + pat_packet(MULTIPLEX_PAT)), PACKET_SIZE)
+        self.assertEqual([packet_pid(p) for p in iter_packets(packet(1) + packet(2))], [1, 2])
+
+    async def test_live_error_is_a_runtime_error(self):
+        self.assertTrue(issubclass(LiveError, RuntimeError))
+
+
+if __name__ == '__main__':
+    unittest.main()

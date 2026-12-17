@@ -1,0 +1,10 @@
+.env
+.env.*
+data/
+.git/
+tests/
+tools/
+docs/
+**/__pycache__/
+coverage.xml
+.coverage

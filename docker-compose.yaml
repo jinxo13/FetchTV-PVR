@@ -1,0 +1,36 @@
+# Credentials come from .env (ACTIVATION_CODE, PIN); only the variables listed here reach the container.
+services:
+  fetchtv-pvr:
+    build:
+      context: .
+      additional_contexts:
+        pyfetchtv: ${PYFETCHTV_DIR:-../pyfetchtv}
+    image: local/fetchtv-pvr:latest
+    container_name: fetchtv-pvr
+    restart: unless-stopped
+    user: "${PVR_UID:-1000}:${PVR_GID:-1000}"
+    # Host networking: HDHomeRun discovery is a UDP broadcast to port 65001, which Docker's bridge network does
+    # not pass to containers. The server listens on PORT (TCP) and 65001 (UDP) directly on this host.
+    network_mode: host
+    environment:
+      ACTIVATION_CODE: ${ACTIVATION_CODE:?Set ACTIVATION_CODE in .env}
+      PIN: ${PIN:?Set PIN in .env}
+      PORT: ${PORT:-5004}
+      BASE_URL: ${BASE_URL:-}
+      DISCOVERY: ${DISCOVERY:-true}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      TUNER_COUNT: ${TUNER_COUNT:-2}
+      IDLE_SECONDS: ${IDLE_SECONDS:-20}
+      TERMINAL_ID: ${TERMINAL_ID:-}
+      FRIENDLY_NAME: ${FRIENDLY_NAME:-FetchTV PVR}
+      TZ: ${TZ:-Australia/Sydney}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

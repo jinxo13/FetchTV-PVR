@@ -1,0 +1,18 @@
+.env
+data/
+__pycache__/
+*.pyc
+.coverage
+coverage.xml
+htmlcov/
+.venv/
+venv/
+.scannerwork/
+*.egg-info/
+build/
+dist/
+# Local notes (box address, region, channel ids): never pushed
+docs/local/
+# tools/probe.py output: holds the box terminal id (MAC address) and IP
+probe_state.json
+probe_report.json
