@@ -14,7 +14,7 @@ from collections.abc import Callable
 from pyfetchtv.api.const.message_types import MessageType, MessageTypeIn
 from pyfetchtv.api.fetchtv import FetchTV
 from pyfetchtv.api.fetchtv_box import FetchTvBox
-from pyfetchtv.api.fetchtv_box_interface import RecordProgramParameters
+from pyfetchtv.api.fetchtv_box_interface import RecordProgramParameters, RecordSeriesParameters
 from pyfetchtv.api.fetchtv_interface import SubscriberMessage
 from pyfetchtv.api.json_objects.epg import Program
 
@@ -26,7 +26,12 @@ logger = logging.getLogger(__name__)
 
 BOOKED = (MessageTypeIn.RECORD_PROGRAM_SUCCESS, MessageTypeIn.RECORD_PROGRAM_START)
 STOPPED = (MessageTypeIn.RECORD_PROGRAM_STOP, MessageTypeIn.RECORD_PROGRAM_CANCEL)
+CHANGES = (MessageType.RECORDING, MessageType.SERIES)  # message groups that change the recordings or series
 BOOK_TIMEOUT = 10.0
+SERIES_TIMEOUT = 10.0
+STOP_TIMEOUT = 5.0
+DEFAULT_LEAD_MINUTES = 3
+DEFAULT_LAG_MINUTES = 5
 BOX_TIMEOUT = 30.0
 GUIDE_TIMEOUT = 60.0
 
@@ -69,6 +74,9 @@ class FetchService:
         self._stopped: dict[int, asyncio.Event] = {}
         self._booking_lock = asyncio.Lock()
         self._guide: Guide | None = None
+        self._kept: set[int] = set()  # recordings the user asked for: release() never removes them
+        self.deleted: set[int] = set()  # recordings deleted from here, until the box drops them
+        self.changed_at = int(time.time())  # when the recordings or series last changed (seconds)
 
     # ---- connection ----
     async def start(self) -> None:
@@ -143,6 +151,8 @@ class FetchService:
             self._loop.call_soon_threadsafe(self._dispatch, message)
 
     def _dispatch(self, message: SubscriberMessage) -> None:
+        if message.group in CHANGES or message.command in STOPPED:
+            self.changed_at = int(time.time())
         if message.command in STOPPED and isinstance(message.message, dict):
             recording_id = message.message.get('id')
             if recording_id is not None:
@@ -185,7 +195,8 @@ class FetchService:
                 return recording.id
         return None
 
-    async def book(self, channel: LineupChannel, programme: Program) -> Booking:
+    async def book(self, channel: LineupChannel, programme: Program, lead_minutes: int = DEFAULT_LEAD_MINUTES,
+                   lag_minutes: int = DEFAULT_LAG_MINUTES) -> Booking:
         """Record a programme (reusing the box's own recording of it if there is one)"""
         async with self._booking_lock:  # failures do not say which booking failed, so book one at a time
             await asyncio.to_thread(self.box.refresh_future_recordings, BOOK_TIMEOUT)
@@ -202,7 +213,8 @@ class FetchService:
                         and str(message.message.get('program_id')) == program_id)
 
             waiter = self._waiter(answered)
-            params = RecordProgramParameters(channel.channel_id, programme.epg_program_id, programme.program_id)
+            params = RecordProgramParameters(channel.channel_id, programme.epg_program_id, programme.program_id,
+                                             lead_minutes, lag_minutes)
             await asyncio.to_thread(self.box.record_program, params)
             reply = await self._wait(waiter, BOOK_TIMEOUT)
             if reply is not None and reply.command == MessageTypeIn.RECORD_PROGRAM_FAILURE:
@@ -221,7 +233,7 @@ class FetchService:
 
     async def release(self, bookings: list[Booking]) -> None:
         """Cancel and delete recordings this service made"""
-        owned = [b for b in bookings if b.owned]
+        owned = [b for b in bookings if b.owned and b.recording_id not in self._kept]
         for booking in owned:
             if not self.stopped_event(booking.recording_id).is_set():
                 await asyncio.to_thread(self.box.cancel_recording, booking.program_id)
@@ -235,3 +247,89 @@ class FetchService:
             logger.info('Deleted recordings %s', [b.recording_id for b in owned])
         for booking in owned:
             self._stopped.pop(booking.recording_id, None)
+
+    # ---- the user's own recordings and series (asked for through the NextPVR API) ----
+    @property
+    def kept(self) -> set[int]:
+        return set(self._kept)
+
+    def keep(self, recording_id: int) -> None:
+        """Never release this recording: the user asked for it (live TV may have made it first)"""
+        self._kept.add(int(recording_id))
+
+    async def schedule(self, channel: LineupChannel, programme: Program, lead_minutes: int = DEFAULT_LEAD_MINUTES,
+                       lag_minutes: int = DEFAULT_LAG_MINUTES) -> int:
+        """Record a programme for the user; returns the recording id"""
+        booking = await self.book(channel, programme, lead_minutes, lag_minutes)
+        self.keep(booking.recording_id)
+        self.changed_at = int(time.time())
+        return booking.recording_id
+
+    async def _stop(self, recording) -> None:
+        """Cancel a scheduled or running recording and wait (briefly) for the box to confirm"""
+        stopped = self.stopped_event(recording.id)
+        await asyncio.to_thread(self.box.cancel_recording, str(recording.program_id))
+        try:
+            await asyncio.wait_for(stopped.wait(), STOP_TIMEOUT)
+        except TimeoutError:
+            logger.warning('The box did not confirm stopping recording %s', recording.id)
+        self.box.recordings.future.pop(recording.id, None)
+
+    async def remove_for_user(self, recording_id: int) -> bool:
+        """
+        The user's explicit delete: cancel a scheduled recording, or stop and delete a running or finished one.
+        This may remove any recording on the box, including ones the user made on the box itself.
+        """
+        recordings = self.box.recordings
+        recording = recordings.future.get(recording_id) or recordings.items.get(recording_id)
+        if recording is None or recording_id in self.deleted:
+            return False
+        scheduled = recording_id in recordings.future and not self.is_recording(recording_id)
+        if scheduled or self.is_recording(recording_id):
+            logger.info('Cancelling recording %s (%s) at the user\'s request', recording_id, recording.name)
+            await self._stop(recording)
+        if not scheduled:
+            logger.info('Deleting recording %s (%s) at the user\'s request', recording_id, recording.name)
+            await asyncio.to_thread(self.box.delete_recordings, [recording_id])
+            self.deleted.add(recording_id)
+        self._kept.discard(recording_id)
+        self.changed_at = int(time.time())
+        return True
+
+    def _series_waiter(self, series_link: str, present: bool) -> _Waiter:
+        def answered(message: SubscriberMessage) -> bool:
+            return message.group == MessageType.SERIES and self.has_series(series_link) == present
+        return self._waiter(answered)
+
+    def has_series(self, series_link: str) -> bool:
+        return any(str(s.series_link) == str(series_link) for s in self.box.recordings.series)
+
+    async def add_series(self, channel: LineupChannel, programme: Program, lead_minutes: int = DEFAULT_LEAD_MINUTES,
+                         lag_minutes: int = DEFAULT_LAG_MINUTES, keep_episodes: int = 0) -> bool:
+        """Record every episode of a programme's series on its channel (a Fetch series tag)"""
+        series_link = str(programme.series_link or '')
+        if not series_link:
+            raise FetchError(f'{programme.title} is not part of a series')
+        if self.has_series(series_link):
+            return True
+        waiter = self._series_waiter(series_link, present=True)
+        params = RecordSeriesParameters(series_link, channel.channel_id, programme.epg_program_id,
+                                        programme.program_id, lead_minutes, lag_minutes, keep_episodes)
+        logger.info('Recording the series %s on %s at the user\'s request', programme.title, channel.name)
+        await asyncio.to_thread(self.box.record_series, params)
+        confirmed = await self._wait(waiter, SERIES_TIMEOUT) is not None
+        await asyncio.to_thread(self.box.refresh_future_recordings, BOOK_TIMEOUT)
+        self.changed_at = int(time.time())
+        return confirmed
+
+    async def cancel_series(self, series_link: str, program_id: str = '') -> bool:
+        """Stop recording a series (the box also cancels its scheduled episodes)"""
+        if not self.has_series(series_link):
+            return False
+        waiter = self._series_waiter(series_link, present=False)
+        logger.info('Cancelling the series %s at the user\'s request', series_link)
+        await asyncio.to_thread(self.box.cancel_series, program_id, series_link)
+        confirmed = await self._wait(waiter, SERIES_TIMEOUT) is not None
+        await asyncio.to_thread(self.box.refresh_future_recordings, BOOK_TIMEOUT)
+        self.changed_at = int(time.time())
+        return confirmed

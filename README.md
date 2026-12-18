@@ -2,7 +2,8 @@
 
 Makes a stock Fetch TV box (tested on a Fetch Mighty, M616T) look like an **HDHomeRun network tuner** with an
 **XMLTV guide**, so Jellyfin, Plex, Emby and Channels DVR can show its free-to-air channels: live TV, the guide
-and the media server's own DVR.
+and the media server's own DVR. It can also be a **NextPVR backend**, so Jellyfin shows the box's own recordings,
+plays them from the box, and schedules recordings and series on the box.
 
 > Not affiliated with Fetch TV. It uses Fetch's unofficial API through
 > [pyfetchtv](https://github.com/jinxo13/pyfetchtv), and has only been tested on a Mighty (M616T).
@@ -21,6 +22,24 @@ how many channels can be watched at once, leaving a tuner for the box's own sche
 recordings are never cancelled or deleted: if the programme is already being recorded, that recording is used.
 
 See [docs/findings.md](docs/findings.md) for the testing behind this.
+
+## Two ways to use it
+
+Each media server uses one of these; you choose which front ends to switch on (both can be on at once, for
+different media servers).
+
+| | Tuner mode (`HDHOMERUN`, on by default) | NextPVR mode (`NEXTPVR`, off by default) |
+|---|---|---|
+| Media server adds | an HDHomeRun tuner and an XMLTV guide | a NextPVR backend (Jellyfin's NextPVR plugin) |
+| Recordings | made by the media server's own DVR and kept by it | made by the box and kept on the box |
+| The box's existing recordings | not shown | shown and played from the box |
+| Series | the media server's | Fetch series recordings (all episodes on a channel) |
+| Works with | Jellyfin, Plex, Emby, Channels DVR | Jellyfin |
+
+In tuner mode one copy of each recording is kept, by the media server; the box's copy is temporary. In NextPVR
+mode the recordings stay only on the box. **NextPVR clients can delete any recording on the box**, including ones
+made on the box itself, when the user deletes it from the media server; set `NEXTPVR_PIN`. Add only one mode to
+each media server: adding both to one Jellyfin shows every channel twice. Plex only supports tuners.
 
 ## Run it
 
@@ -47,6 +66,15 @@ Dashboard → Live TV → Tuner devices → add **HD Homerun**. Jellyfin should 
 "Detected devices" when its server is on the same network; if not, enter the URL `http://<host>:5004`. (Jellyfin in
 Docker needs host networking too to hear discovery.) Then TV guide data providers →
 add **XMLTV**, file or URL `http://<host>:5004/guide.xml`. The channel numbers match, so no mapping is needed.
+
+### Jellyfin in NextPVR mode
+
+Set `NEXTPVR=true` and `NEXTPVR_PIN` (4 to 12 digits) in `.env`, and restart. In Jellyfin: Dashboard → Plugins →
+Catalog → install **NextPVR**, restart Jellyfin, then in the plugin's settings give the URL `http://<host>:5004` and
+the PIN. Don't add the HDHomeRun tuner or the XMLTV guide to the same Jellyfin. The box's recordings appear under
+"NextPVR Recordings"; recordings and series scheduled from Jellyfin's guide are made on the box. A series records
+every episode of the programme on its channel (Fetch's series recording), so Jellyfin's "this time only" and "any
+channel" choices are refused. Kodi's pvr.nextpvr add-on is not supported yet (it uses the XML form of the API).
 
 ### Plex
 
@@ -82,13 +110,16 @@ and in `.env`: `TRUSTED_PROXIES=172.16.0.0/12` (Docker's networks, where the pro
 | `ACTIVATION_CODE`, `PIN` | (required) | Fetch account credentials |
 | `PORT` | `5004` | HTTP port |
 | `BASE_URL` | from each request | URL clients should use, e.g. `http://192.168.1.10:5004` |
-| `DISCOVERY` | `true` | answer HDHomeRun discovery on UDP port 65001 |
+| `HDHOMERUN` | `true` | the HDHomeRun tuner and XMLTV guide (tuner mode) |
+| `NEXTPVR` | `false` | the NextPVR backend (NextPVR mode) |
+| `NEXTPVR_PIN` | `0000` | the PIN NextPVR clients log in with; set your own, they can delete recordings |
+| `DISCOVERY` | `true` | answer HDHomeRun discovery on UDP port 65001 (tuner mode) |
 | `TRUSTED_PROXIES` | | reverse proxies whose `X-Forwarded-Proto`/`-Host` are used, e.g. `172.16.0.0/12` |
 | `TUNER_COUNT` | `2` | channels that can be watched at once |
 | `IDLE_SECONDS` | `20` | how long a channel keeps recording after its last viewer leaves |
 | `TERMINAL_ID` | | which box, if the account has several |
 | `TZ` | `Australia/Sydney` | time zone of the guide's times (e.g. `Australia/Perth`) |
-| `DATA_DIR` | `data` (`/data` in Docker) | `channels.json` and state |
+| `DATA_DIR` | `data` (`/data` in Docker) | `channels.json`, state, and the NextPVR id numbers |
 | `LOG_LEVEL` | `INFO` | |
 
 ## Channels
@@ -144,6 +175,8 @@ ignored. The status page lists the ids in use; `data/scan-report.txt` lists the 
 | `/discover.json`, `/lineup.json`, `/lineup_status.json`, `/lineup.post`, `/device.xml` | HDHomeRun API |
 | `/auto/v<number>` | live stream (MPEG-TS) |
 | `/guide.xml` (also `/xmltv.xml`) | XMLTV guide, channel ids are the channel numbers |
+| `/service?method=…` | NextPVR API (v5, JSON): sessions, channels, listings, recordings, series, settings |
+| `/live?channeloid=<id>`, `/live?recording=<id>` | NextPVR live stream, and recordings played from the box (byte ranges work) |
 | `/`, `/status.json`, `/health` | status |
 
 ## Development
@@ -165,6 +198,11 @@ python tools/sonar_issues.py fetchtv-pvr   # quality gate, issues and hotspots
 - Silicondust's HDHomeRun HTTP API (`discover.json`, `lineup.json`, `lineup_status.json`, `/auto/v<channel>`),
   which media servers use to talk to network tuners.
 - The [XMLTV](https://github.com/XMLTV/xmltv) format (`xmltv.dtd`) for the guide.
+- The NextPVR v5 API, as its clients use it: Jellyfin's
+  [NextPVR plugin](https://github.com/jellyfin/jellyfin-plugin-nextpvr) (GPL-2.0) and Kodi's
+  [pvr.nextpvr](https://github.com/kodi-pvr/pvr.nextpvr) (GPL-2.0). Their source shows the calls, fields and
+  login a NextPVR server must answer. No code is copied; `fetchtv_pvr/nextpvr.py` is a separate implementation.
+  Not affiliated with NextPVR.
 - ISO/IEC 13818-1 (MPEG-2 transport streams): PAT and PMT sections, PCR and continuity counters, and the
   CRC-32/MPEG-2 used in `fetchtv_pvr/ts.py`.
 - [pyfetchtv](https://github.com/jinxo13/pyfetchtv) for the Fetch TV cloud API and box control, and

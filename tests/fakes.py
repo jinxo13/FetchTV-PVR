@@ -57,6 +57,13 @@ class FakeRecording(SimpleNamespace):
     pass
 
 
+def series_tag(series_link, name='Drama', channel_id='50000001', **fields) -> SimpleNamespace:
+    values = dict(series_link=series_link, id=series_link, name=name, channel_id=channel_id,
+                  channel_name='ABC TV HD', episodes_to_keep=0, lead_time=3, lag_time=5)
+    values.update(fields)
+    return SimpleNamespace(**values)
+
+
 class FakeBox:
     """Enough of FetchTvBox for FetchService. reply(params) decides what the box answers to a booking."""
 
@@ -67,17 +74,25 @@ class FakeBox:
         self.is_in_standby = False
         self.storage = SimpleNamespace(free_space=100.0)
         self.dvb_channels = {'50000001': channel()}
-        self.recordings = SimpleNamespace(future={}, items={}, active=[])
+        self.recordings = SimpleNamespace(future={}, items={}, active=[], series=[])
         self.booked: list = []
         self.cancelled: list = []
         self.deleted: list = []
+        self.series_booked: list = []
+        self.series_cancelled: list = []
+        self.series_reply = True  # whether the box confirms series changes
         self.refreshes = 0
         self.next_id = 1000
         self.reply: Callable | None = self.reply_success
 
-    def add_recording(self, recording_id, program_id, future=True, active=False):
-        recording = FakeRecording(id=recording_id, program_id=program_id, pending_delete=False,
-                                  dlna_url=f'http://box/web/{recording_id}')
+    def add_recording(self, recording_id, program_id, future=True, active=False, **fields):
+        values = dict(id=recording_id, program_id=program_id, pending_delete=False,
+                      dlna_url=f'http://box/web/{recording_id}', name='News', description='The news',
+                      episode_title='', season='', episode='', channel_id='50000001', channel_name='ABC TV HD',
+                      program_start=1_000_000, program_end=4_600_000, record_start=820_000,
+                      record_end=4_900_000, series_id='', size=1000, view_count=0)
+        values.update(fields)
+        recording = FakeRecording(**values)
         self.recordings.items[recording_id] = recording
         if future:
             self.recordings.future[recording_id] = recording
@@ -111,6 +126,20 @@ class FakeBox:
 
     def delete_recordings(self, ids):
         self.deleted.extend(ids)
+
+    def record_series(self, params):
+        self.series_booked.append(params)
+        if self.series_reply:
+            self.recordings.series.append(series_tag(params.series_link, channel_id=params.channel_id))
+            reply = message(MessageTypeIn.SERIES_TAG_LIST, MessageType.SERIES)
+            threading.Timer(0.01, self.publish, args=(reply,)).start()
+
+    def cancel_series(self, program_id, series_link):
+        self.series_cancelled.append((program_id, series_link))
+        if self.series_reply:
+            self.recordings.series[:] = [s for s in self.recordings.series if s.series_link != series_link]
+            reply = message(MessageTypeIn.SERIES_TAG_LIST, MessageType.SERIES)
+            threading.Timer(0.01, self.publish, args=(reply,)).start()
 
 
 class FakeClient:

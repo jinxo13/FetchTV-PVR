@@ -14,6 +14,7 @@ from fetchtv_pvr.discovery import DeviceInfo, device_id, direct_url, local_addre
 from fetchtv_pvr.fetch import FetchError, FetchService
 from fetchtv_pvr.lineup import LineupError, build_lineup
 from fetchtv_pvr.live import LiveManager
+from fetchtv_pvr.nextpvr import NextPvr
 from fetchtv_pvr.web import create_app
 
 logger = logging.getLogger('fetchtv_pvr')
@@ -37,13 +38,19 @@ async def serve(settings: Settings, fetch: FetchService | None = None, stop: asy
     try:
         channels = build_lineup(fetch.box.dvb_channels, settings.channels_file)
         await live.open()
-        runner = web.AppRunner(create_app(settings, fetch, live, channels), access_log=None)
+        nextpvr = NextPvr(settings, fetch, live, channels) if settings.nextpvr else None
+        if nextpvr is not None and settings.nextpvr_pin == '0000':
+            logger.warning('The NextPVR backend uses the default PIN 0000: set NEXTPVR_PIN, because its '
+                           'clients can delete any recording on the box')
+        runner = web.AppRunner(create_app(settings, fetch, live, channels, nextpvr), access_log=None)
         await runner.setup()
         await web.TCPSite(runner, settings.host, settings.port).start()
-        if settings.discovery:
+        if settings.hdhomerun and settings.discovery:
             discovery = await start_discovery(settings.host, discovery_info(settings, fetch))
-        logger.info('FetchTV-PVR %s listening on port %d with %d channels', __version__, settings.port,
-                    len(channels))
+        modes = ' and '.join(name for name, on in (('HDHomeRun', settings.hdhomerun), ('NextPVR', settings.nextpvr))
+                             if on)
+        logger.info('FetchTV-PVR %s listening on port %d with %d channels (%s)', __version__, settings.port,
+                    len(channels), modes)
         if stop is None:
             stop = asyncio.Event()
             loop = asyncio.get_running_loop()

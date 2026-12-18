@@ -43,6 +43,34 @@ class ServeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((Path(folder) / 'state.json').exists())  # nothing was recorded
 
 
+class NextPvrStartTests(unittest.IsolatedAsyncioTestCase):
+    async def test_serves_the_nextpvr_api_and_warns_about_the_default_pin(self):
+        with tempfile.TemporaryDirectory() as folder:
+            port = free_port()
+            settings = Settings.from_env({'ACTIVATION_CODE': 'c', 'PIN': 'p', 'HOST': '127.0.0.1', 'NEXTPVR': 'on',
+                                          'HDHOMERUN': 'off', 'PORT': str(port), 'DATA_DIR': folder})
+            client = FakeClient(guide=epg({'500001': [row(1, 'News', 0, 10)]}))
+            stop = asyncio.Event()
+            with self.assertLogs('fetchtv_pvr', 'INFO') as logs, \
+                    patch.object(entry, 'start_discovery', side_effect=AssertionError('no discovery')):
+                server = asyncio.create_task(entry.serve(settings, FetchService(settings, lambda: client), stop))
+                async with aiohttp.ClientSession() as session:
+                    for _ in range(100):
+                        try:
+                            url = f'http://127.0.0.1:{port}/service?method=session.initiate&device=test'
+                            async with session.get(url) as response:
+                                answer = await response.json()
+                                break
+                        except aiohttp.ClientConnectionError:
+                            await asyncio.sleep(0.02)
+                stop.set()
+                await asyncio.wait_for(server, 5)
+        self.assertEqual(answer['stat'], 'ok')
+        text = '\n'.join(logs.output)
+        self.assertIn('default PIN 0000', text)
+        self.assertIn('(NextPVR)', text)
+
+
 class ShutdownWithViewerTests(unittest.IsolatedAsyncioTestCase):
     async def test_stops_promptly_while_a_viewer_is_connected(self):
         with tempfile.TemporaryDirectory() as folder:

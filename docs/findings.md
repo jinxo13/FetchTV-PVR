@@ -77,6 +77,16 @@ Live TV = record the programme on now and stream the growing file:
   works), **random future `Last-Modified`** (don't pass it on).
 - **Bounded ranges are truncated to whole 188-byte packets** (`bytes=0-1023` gave 940 bytes, then the
   connection broke). Use open-ended or 188-aligned ranges only.
+- **Null packets in every answer (found 18 Dec 2026).** Each answer starts with a null packet (PID 0x1FFF), and
+  while a file is still being recorded the box puts another null packet before each block it sends: every
+  1,048,476 bytes (5,577 packets) of an answer, and after each wait for new data near the write position. The
+  broadcasts themselves carry none (a finished 128 MB file had no other null packet). With the null packets
+  dropped, an answer from offset B is the file's data from B, byte for byte, finished or growing; a request
+  without a Range header has one more null packet at the start. A Range that does not start on a packet
+  boundary gets garbled data. The partial packet that ends most files is never sent, though the reported
+  size counts it. So: always request an open-ended range from a packet boundary, drop null packets, and count
+  offsets in data bytes (a finished file's data size is its reported size rounded down to whole packets, less
+  one packet). Before this, live TV's resume after an early end could repeat or skip a packet.
 - No DLNA time seek (`TimeSeekRange` ignored). DLNA flags: byte seek yes, connection stalling yes.
 - Finished-recording download speed: about 284 Mbit/s.
 - The DLNA tree has only `Recordings` and `Movies` (empty). In-progress items have `size="-1"`.
@@ -223,6 +233,37 @@ Built and deployed (Docker, port 5004); tested with curl/ffprobe and Jellyfin 12
 - Killing the server leaves its recording; the state file let the next start cancel and delete it.
 - Jellyfin needs no channel mapping: XMLTV channel ids are the lineup's GuideNumbers.
 
+## Phase 2 results (18 Dec 2026)
+
+Built the NextPVR backend (`NEXTPVR=true`) and tested it on the box, through the API directly and from
+Jellyfin 12.4 with its NextPVR plugin (version 15):
+
+- **Clients and ids.** Jellyfin's plugin uses the v5 JSON API: `session.initiate`/`session.login` (md5 of
+  `:` + md5(PIN) + `:` + salt), `setting.list`, `channel.list`, `channel.listings`, `recording.list`
+  (`filter=ready|pending`), `recording.lastupdated` (polled), `recording.save`/`delete`,
+  `recording.recurring.list`/`save`/`delete`, and `/live?channeloid=` or `/live?recording=` with the session id.
+  It reads every id as a 32-bit integer, but Fetch's ids are far larger (programme ids about 4e10, recording
+  ids about 1e15, channel ids about 1e10), so the server numbers them itself and keeps the numbers in
+  `data/nextpvr-ids.json`. Kodi's pvr.nextpvr add-on uses the XML form of the same API: not supported yet.
+- **Recordings list.** The box's list includes recordings deleted earlier (`pendingDelete`), live TV's own
+  temporary ones, cancelled bookings (still listed, with a start in the future) and occasionally one with no
+  data (size 0). The first three are hidden; the empty one is reported as failed (Jellyfin hides those).
+  Series tags and recordings name a Fetch channel id that is often not the lineup's id for that channel; they
+  are matched to the lineup through the guide channel (epg id).
+- **Scheduling.** `recording.save` books the programme on the box (`RECORD_PROGRAM_SUCCESS` in about 1 s); the
+  box fills in the padded start and end only when the recording starts. `recording.delete` of a scheduled
+  recording cancels it; of a running one stops it (`RECORD_PROGRAM_STOP` in about 1.5 s) then deletes it; of a
+  finished one deletes it. A cancelled booking stays in the box's list.
+- **Series.** `recording.recurring.save` with a programme that has a `series_link` tags the series on its
+  channel; `SERIES_TAG_LIST` confirms it within about 1 s, and the box then books only the next episode, a few
+  seconds later. Cancelling the tag (`DISABLE_SERIES_TAG` with a programme id of the series) also cancels the
+  booked episode. Jellyfin's "record series" sends recurring type 2 (all episodes on this channel), which is what
+  a Fetch series tag does; the timeslot and any-channel kinds are refused.
+- **Playback** of the box's recordings goes through the server (see the null packets under Stream details), so
+  seeking works and every range is exact; Jellyfin direct-plays them. Live TV through the plugin worked like
+  the HDHomeRun tuner, with about 10 s to open (most of it Jellyfin probing).
+- A recording that live TV made and the user then schedules is kept: live TV's clean-up leaves it.
+
 ## Proxy architecture (planned)
 
 Single container, Python (asyncio), built on pyfetchtv:
@@ -233,7 +274,8 @@ Single container, Python (asyncio), built on pyfetchtv:
 - **Stream layer:** DLNA proxy: PAT rewrite, header clean-up, reconnect on early EOF, PCR join.
 - **Live sessions:** record now, follow, chain the next programme, share between viewers, delete when idle.
 - **Front-ends:** HDHomeRun API, `/guide.xml` (XMLTV from Fetch: same channel IDs and numbers as the
-  lineup, episode-num xmltv_ns and on-screen, categories, logos, +1000 offsets), web UI; later NextPVR API.
+  lineup, episode-num xmltv_ns and on-screen, categories, logos, +1000 offsets), the NextPVR API (phase 2,
+  JSON; XML for Kodi still to do), web UI.
 
 Never commit credentials (`ACTIVATION_CODE`, `PIN` in `.env`). The README should say: not affiliated with
 Fetch TV, uses an unofficial API, tested on Mighty M616T only.

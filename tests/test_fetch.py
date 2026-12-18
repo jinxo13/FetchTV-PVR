@@ -89,6 +89,85 @@ class FetchServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.service.is_recording(8))
 
 
+class UserRecordingTests(unittest.IsolatedAsyncioTestCase):
+    """What the NextPVR API asks for on the user's behalf"""
+
+    async def asyncSetUp(self):
+        self.client = FakeClient(guide=epg({'500001': [row(5, 'News', 0, 10)]}))
+        self.service = FetchService(SETTINGS, client_factory=lambda: self.client)
+        await self.service.start()
+        self.box = self.client.box
+
+    async def test_schedule_passes_the_padding_and_keeps_the_recording(self):
+        before = self.service.changed_at = 0
+        recording_id = await self.service.schedule(lineup_channel(), programme(), 1, 2)
+        params = self.box.booked[0]
+        self.assertEqual((params.lead_time_min, params.lag_time_min), (1, 2))
+        self.assertIn(recording_id, self.service.kept)
+        self.assertGreater(self.service.changed_at, before)
+
+    async def test_release_leaves_a_recording_the_user_asked_for(self):
+        live = await self.service.book(lineup_channel(), programme())  # live TV made it first
+        self.assertEqual(await self.service.schedule(lineup_channel(), programme()), live.recording_id)
+        await self.service.release([live])
+        self.assertEqual((self.box.cancelled, self.box.deleted), ([], []))
+
+    async def test_removing_a_scheduled_recording_cancels_it(self):
+        self.box.add_recording(70, 5, future=True)
+        self.assertTrue(await self.service.remove_for_user(70))
+        self.assertEqual((self.box.cancelled, self.box.deleted), (['5'], []))
+        self.assertNotIn(70, self.box.recordings.future)
+
+    async def test_removing_a_running_recording_stops_and_deletes_it(self):
+        self.box.add_recording(71, 6, future=False, active=True)
+        self.assertTrue(await self.service.remove_for_user(71))
+        self.assertEqual((self.box.cancelled, self.box.deleted), (['6'], [71]))
+        self.assertIn(71, self.service.deleted)
+
+    async def test_removing_a_finished_recording_deletes_it_even_if_the_user_made_it_on_the_box(self):
+        self.box.add_recording(72, 7, future=False)
+        self.assertTrue(await self.service.remove_for_user(72))
+        self.assertEqual((self.box.cancelled, self.box.deleted), ([], [72]))
+        self.assertFalse(await self.service.remove_for_user(72))  # already gone
+        self.assertFalse(await self.service.remove_for_user(999))
+
+    async def test_an_unconfirmed_stop_only_warns(self):
+        self.box.add_recording(73, 8, future=False, active=True)
+        self.box.cancel_recording = lambda program_id: None
+        with patch.object(fetch, 'STOP_TIMEOUT', 0.05), self.assertLogs('fetchtv_pvr.fetch', 'WARNING'):
+            self.assertTrue(await self.service.remove_for_user(73))
+        self.assertEqual(self.box.deleted, [73])
+
+    async def test_add_and_cancel_a_series(self):
+        tagged = Guide(epg({'1': [row(9, 'Drama', 0, 10, series_link='S1')]})).programmes(1)[0]
+        self.assertTrue(await self.service.add_series(lineup_channel(), tagged, 2, 4, 3))
+        params = self.box.series_booked[0]
+        self.assertEqual((params.series_link, params.lead_time_min, params.num_episodes_to_keep), ('S1', 2, 3))
+        self.assertTrue(self.service.has_series('S1'))
+        self.assertTrue(await self.service.add_series(lineup_channel(), tagged))  # already: nothing sent
+        self.assertEqual(len(self.box.series_booked), 1)
+        self.assertTrue(await self.service.cancel_series('S1', '9'))
+        self.assertEqual(self.box.series_cancelled, [('9', 'S1')])
+        self.assertFalse(await self.service.cancel_series('S1'))
+
+    async def test_series_need_a_series_link_and_a_confirmation(self):
+        with self.assertRaisesRegex(FetchError, 'not part of a series'):
+            await self.service.add_series(lineup_channel(), programme())
+        tagged = Guide(epg({'1': [row(9, 'Drama', 0, 10, series_link='S2')]})).programmes(1)[0]
+        self.box.series_reply = False
+        with patch.object(fetch, 'SERIES_TIMEOUT', 0.05):
+            self.assertFalse(await self.service.add_series(lineup_channel(), tagged))
+
+    async def test_recording_and_series_messages_move_the_change_clock(self):
+        self.service.changed_at = 0
+        self.client.publish(message(MessageTypeIn.RECORDINGS_UPDATE))
+        for _ in range(50):
+            if self.service.changed_at:
+                break
+            await asyncio.sleep(0.01)
+        self.assertGreater(self.service.changed_at, 0)
+
+
 class StartTests(unittest.IsolatedAsyncioTestCase):
     async def start(self, client, settings=SETTINGS):
         service = FetchService(settings, client_factory=lambda: client)

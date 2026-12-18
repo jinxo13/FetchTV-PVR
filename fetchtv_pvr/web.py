@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from aiohttp import web
 
-from fetchtv_pvr import __version__
+from fetchtv_pvr import __version__, nextpvr as nextpvr_api
 from fetchtv_pvr.config import Settings
 from fetchtv_pvr.discovery import device_id, direct_url
 from fetchtv_pvr.fetch import BookingFailed, FetchError, FetchService, now_ms
@@ -146,6 +146,11 @@ async def stream(request: web.Request) -> web.StreamResponse:
     channel = find_channel(request, request.match_info['number'])
     if channel is None:
         raise web.HTTPNotFound(text='Unknown channel')
+    return await send_live(request, channel)
+
+
+async def send_live(request: web.Request, channel: LineupChannel) -> web.StreamResponse:
+    """Stream a channel live to this request, starting it if nobody is watching it yet"""
     try:
         live, viewer = await request.app[LIVE].watch(channel)
     except (TunersBusy, BookingFailed) as error:
@@ -230,8 +235,7 @@ code{{background:#f3f3f3;padding:0 .3rem}}</style>
 <p>Box <b>{html.escape(str(box['label']))}</b>: {'connected' if status['connected'] else 'not connected'},
 {box['active_recordings']} recording now, {html.escape(str(box['free_space_gb']))} GB free.
 Guide: {status['guide_programmes']} programmes.</p>
-<p>Add as an HDHomeRun tuner: <code>{html.escape(url)}</code>.
-XMLTV guide: <code>{html.escape(url)}/guide.xml</code></p>
+{_setup_text(request.app[SETTINGS], url)}
 <h2>Watching ({len(status['live'])} of {status['tuners']} tuners)</h2>
 <table><tr><th>No.</th><th>Channel</th><th>Programme</th><th>Viewers</th><th>MB sent</th></tr>{live_rows}</table>
 <h2>Channels ({status['channels']})</h2>
@@ -239,6 +243,19 @@ XMLTV guide: <code>{html.escape(url)}/guide.xml</code></p>
 <p><small>FetchTV-PVR {__version__}. Not affiliated with Fetch TV.</small></p>
 </body></html>"""
     return web.Response(text=page, content_type='text/html')
+
+
+def _setup_text(settings: Settings, url: str) -> str:
+    """How to add this server to a media server, for the front ends that are on"""
+    url = html.escape(url)
+    parts = []
+    if settings.hdhomerun:
+        parts.append(f'<p>Tuner mode: add an HDHomeRun tuner <code>{url}</code> and the XMLTV guide '
+                     f'<code>{url}/guide.xml</code>.</p>')
+    if settings.nextpvr:
+        parts.append(f'<p>NextPVR mode: point a NextPVR client (Jellyfin\'s NextPVR plugin) at <code>{url}</code> '
+                     'with your NEXTPVR_PIN.</p>')
+    return '\n'.join(parts)
 
 
 @web.middleware
@@ -251,17 +268,30 @@ async def security_headers(request: web.Request, handler):
     return response
 
 
-def create_app(settings: Settings, fetch: FetchService, live: LiveManager, channels: list[LineupChannel]
-               ) -> web.Application:
+def create_app(settings: Settings, fetch: FetchService, live: LiveManager, channels: list[LineupChannel],
+               nextpvr: nextpvr_api.NextPvr | None = None) -> web.Application:
+    """The web server, with the HDHomeRun front end if settings.hdhomerun, and NextPVR's if nextpvr is given"""
     app = web.Application(middlewares=[security_headers])
     app[SETTINGS] = settings
     app[FETCH] = fetch
     app[LIVE] = live
     app[LINEUP] = channels
     app[GUIDE_CACHE] = {}
-    number = r'{number:\d{1,4}(?:\.\d{1,3})?}'
     app.add_routes([
         web.get('/', index),
+        web.get('/status.json', status_json),
+        web.get('/health', health),
+    ])
+    if settings.hdhomerun:
+        _add_hdhomerun(app)
+    if nextpvr is not None:
+        nextpvr_api.setup(app, nextpvr)
+    return app
+
+
+def _add_hdhomerun(app: web.Application) -> None:
+    number = r'{number:\d{1,4}(?:\.\d{1,3})?}'
+    app.add_routes([
         web.get('/discover.json', discover),
         web.get('/lineup_status.json', lineup_status),
         web.get('/lineup.json', lineup),
@@ -271,7 +301,4 @@ def create_app(settings: Settings, fetch: FetchService, live: LiveManager, chann
         web.get(f'/tuner{{tuner:\\d}}/v{number}', stream, allow_head=False),
         web.get('/guide.xml', guide_xml),
         web.get('/xmltv.xml', guide_xml),
-        web.get('/status.json', status_json),
-        web.get('/health', health),
     ])
-    return app
