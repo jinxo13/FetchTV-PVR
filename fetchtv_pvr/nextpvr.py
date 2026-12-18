@@ -12,10 +12,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import inspect
+import json
 import logging
+import os
 import secrets
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from aiohttp import web
 
@@ -32,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 API_VERSION = 60200  # the NextPVR version reported: clients switch features on by it
 SESSION_IDLE_SECONDS = 30 * 86400
+SESSION_SAVE_SECONDS = 3600  # how often a session's last use is written down while it is in use
 MAX_SESSIONS = 64
 LOGIN_FAILURES = 5  # failed logins from one address before it must wait
 LOGIN_LOCKOUT_SECONDS = 60
@@ -51,23 +55,35 @@ class Session:
     device: str
     remote: str | None
     logged_in: bool = False
-    last_used: float = field(default_factory=time.monotonic)
+    last_used: float = field(default_factory=time.time)
+    saved_use: float = 0.0  # last_used as last written to the file
 
 
 class Sessions:
-    """Client sessions, with a limit on failed logins per address"""
+    """
+    Client sessions, with a limit on failed logins per address.
 
-    def __init__(self, pin: str, clock=time.monotonic):
+    Logged-in sessions are kept in a file (when given one), so clients stay logged in when the server restarts:
+    Jellyfin's plugin keeps its session id and does not always log in again, and live TV then fails until it
+    does. The file is only readable by its owner, since a session id is as good as the PIN. It also holds a
+    fingerprint of the PIN, so changing the PIN logs every client out.
+    """
+
+    def __init__(self, pin: str, clock=time.time, path: Path | None = None):
         self._pin_hash = md5_hex(pin)
+        self._fingerprint = hashlib.sha256(f'fetchtv-pvr sessions:{self._pin_hash}'.encode()).hexdigest()
         self._clock = clock
+        self._path = path
         self._sessions: dict[str, Session] = {}
         self._failures: dict[str, tuple[int, float]] = {}
+        self._load()
 
     def initiate(self, device: str, remote: str | None) -> tuple[str, str]:
         self._expire()
         if len(self._sessions) >= MAX_SESSIONS:
             oldest = min(self._sessions, key=lambda sid: self._sessions[sid].last_used)
-            del self._sessions[oldest]
+            if self._sessions.pop(oldest).logged_in:
+                self._save()
         sid, salt = secrets.token_hex(16), secrets.token_hex(16)
         self._sessions[sid] = Session(salt, device[:40], remote, last_used=self._clock())
         return sid, salt
@@ -85,6 +101,7 @@ class Sessions:
             session.logged_in = True
             session.last_used = self._clock()
             self._failures.pop(remote or '', None)
+            self._save()
             return True
         count, since = self._failures.get(remote or '', (0, self._clock()))
         if self._clock() - since >= LOGIN_LOCKOUT_SECONDS:
@@ -98,12 +115,57 @@ class Sessions:
         if session is None or not session.logged_in or self._clock() - session.last_used > SESSION_IDLE_SECONDS:
             return False
         session.last_used = self._clock()
+        if session.last_used - session.saved_use >= SESSION_SAVE_SECONDS:
+            self._save()
         return True
 
     def _expire(self) -> None:
         now = self._clock()
-        for sid in [sid for sid, s in self._sessions.items() if now - s.last_used > SESSION_IDLE_SECONDS]:
+        expired = [sid for sid, s in self._sessions.items() if now - s.last_used > SESSION_IDLE_SECONDS]
+        for sid in expired:
             del self._sessions[sid]
+        if expired:
+            self._save()
+
+    def _load(self) -> None:
+        if self._path is None:
+            return
+        try:
+            data = json.loads(self._path.read_text(encoding='utf-8'))
+            if data.get('pin') != self._fingerprint:
+                logger.info('The NextPVR PIN changed: clients must log in again')
+                return
+            now = self._clock()
+            for sid, saved in data['sessions'].items():
+                last_used = float(saved['last_used'])
+                if now - last_used <= SESSION_IDLE_SECONDS:
+                    self._sessions[str(sid)] = Session(str(saved['salt']), str(saved['device'])[:40], None,
+                                                       logged_in=True, last_used=last_used, saved_use=last_used)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            logger.warning('Ignoring unreadable %s: NextPVR clients must log in again', self._path)
+            self._sessions.clear()
+
+    def _save(self) -> None:
+        if self._path is None:
+            return
+        kept = {sid: s for sid, s in self._sessions.items() if s.logged_in}
+        data = {'pin': self._fingerprint,
+                'sessions': {sid: {'salt': s.salt, 'device': s.device, 'last_used': s.last_used}
+                             for sid, s in kept.items()}}
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self._path.with_suffix('.tmp')
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
+                json.dump(data, file)
+            os.replace(temporary, self._path)
+        except OSError as error:
+            logger.warning('Could not save NextPVR sessions to %s: %s', self._path, error)
+            return
+        for session in kept.values():
+            session.saved_use = session.last_used
 
 
 def ok(**fields) -> web.Response:
@@ -131,13 +193,14 @@ class NextPvr:
     """The API's state: who is logged in, and the numbers given to Fetch's ids"""
 
     def __init__(self, settings: Settings, fetch: FetchService, live: LiveManager, lineup: list[LineupChannel],
-                 ids: IdMap | None = None):
+                 ids: IdMap | None = None, sessions: Sessions | None = None):
         self.settings = settings
         self.fetch = fetch
         self.live = live
         self.lineup = lineup
         self.ids = ids if ids is not None else IdMap(settings.data_dir / 'nextpvr-ids.json')
-        self.sessions = Sessions(settings.nextpvr_pin)
+        self.sessions = sessions if sessions is not None else Sessions(
+            settings.nextpvr_pin, path=settings.data_dir / 'nextpvr-sessions.json')
 
     # ---- channels ----
     def channel_number(self, channel: LineupChannel) -> int:

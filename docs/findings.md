@@ -286,9 +286,10 @@ pressing play to a picture before the changes below):
   probe, a second client, a quick return to the channel) gets them at once. Default ffprobe as the first
   viewer: 10.6 s → 8.4 s; joining a running channel: 8.0 s → 0.1 s; 0 continuity errors.
 - **Not changeable here:** Jellyfin's 3 s wait, the booking, the box's 404 period and the 3 s probe window.
-- **Sessions after a restart.** NextPVR sessions live in memory. After the server restarts, the plugin can keep
-  using its old session id (it stores one in its settings) and live TV gets 401 until the plugin logs in again
-  (seen once only after restarting Jellyfin). Keeping sessions across restarts would avoid it.
+- **Sessions after a restart.** The plugin keeps its session id (it stores one in its settings) and does not
+  always log in again when the server restarts; with sessions only in memory, live TV then got 401 until it
+  did (seen once only after restarting Jellyfin). Logged-in sessions are now kept in
+  `data/nextpvr-sessions.json` (owner-only, dropped when the PIN changes).
 
 ## Proxy architecture (planned)
 

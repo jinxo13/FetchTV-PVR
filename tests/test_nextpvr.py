@@ -1,4 +1,5 @@
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,6 +87,81 @@ class SessionTests(unittest.TestCase):
             self.sessions.initiate('jellyfin', None)
         self.assertNotIn(first, self.sessions._sessions)
         self.assertEqual(len(self.sessions._sessions), nextpvr.MAX_SESSIONS)
+
+
+class SavedSessionTests(unittest.TestCase):
+    """Logged-in sessions survive a restart"""
+
+    def setUp(self):
+        self.clock = Clock()
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.path = Path(self.folder.name) / 'nextpvr-sessions.json'
+
+    def sessions(self, pin=PIN) -> Sessions:
+        return Sessions(pin, self.clock, self.path)
+
+    def login(self, sessions: Sessions) -> str:
+        sid, salt = sessions.initiate('jellyfin', '192.0.2.5')
+        self.assertTrue(sessions.login(sid, md5(f':{md5(PIN)}:{salt}'), '192.0.2.5'))
+        return sid
+
+    def test_a_logged_in_session_is_valid_after_a_restart(self):
+        first = self.sessions()
+        sid = self.login(first)
+        waiting, _ = first.initiate('not logged in', None)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        restarted = self.sessions()
+        self.assertTrue(restarted.valid(sid))
+        self.assertFalse(restarted.valid(waiting))
+        self.assertNotIn(PIN, self.path.read_text())
+
+    def test_use_is_written_down_now_and_then(self):
+        first = self.sessions()
+        sid = self.login(first)
+        self.clock.now += nextpvr.SESSION_IDLE_SECONDS - 10
+        self.assertTrue(first.valid(sid))  # long enough since the last save: saved again
+        self.clock.now += 20
+        self.assertTrue(self.sessions().valid(sid))  # still within the idle limit, as of that use
+
+    def test_a_new_pin_logs_everyone_out(self):
+        sid = self.login(self.sessions())
+        with self.assertLogs('fetchtv_pvr.nextpvr', 'INFO'):
+            self.assertFalse(self.sessions('2468').valid(sid))
+
+    def test_expired_and_dropped_sessions_are_not_kept(self):
+        first = self.sessions()
+        old = self.login(first)
+        self.clock.now += nextpvr.SESSION_IDLE_SECONDS + 1
+        newer = self.login(first)  # logging in drops the expired one
+        self.assertEqual(list(json.loads(self.path.read_text())['sessions']), [newer])
+        self.assertFalse(self.sessions().valid(old))
+        self.clock.now += 1
+        with patch.object(nextpvr, 'MAX_SESSIONS', 1):
+            first.initiate('another', None)  # the limit pushes the logged-in one out
+        self.assertEqual(json.loads(self.path.read_text())['sessions'], {})
+
+    def test_an_expired_saved_session_is_not_loaded(self):
+        sid = self.login(self.sessions())
+        self.clock.now += nextpvr.SESSION_IDLE_SECONDS + 1
+        self.assertFalse(self.sessions().valid(sid))
+
+    def test_an_unreadable_file_is_ignored(self):
+        for text in ('not json', '{"pin": "x"}', '[1]'):
+            self.path.write_text(text)
+            with self.assertLogs('fetchtv_pvr.nextpvr', 'INFO'):
+                self.assertFalse(self.sessions().valid('anything'))
+        fingerprint = Sessions(PIN, self.clock)._fingerprint
+        self.path.write_text(json.dumps({'pin': fingerprint, 'sessions': {'s': {'salt': 1}}}))
+        with self.assertLogs('fetchtv_pvr.nextpvr', 'WARNING'):
+            self.assertFalse(self.sessions().valid('s'))
+
+    def test_a_failed_save_is_logged(self):
+        self.path.mkdir()  # a directory where the file should be
+        with self.assertLogs('fetchtv_pvr.nextpvr', 'WARNING'):
+            sessions = self.sessions()
+            sid = self.login(sessions)
+        self.assertTrue(sessions.valid(sid))  # still logged in for now
 
 
 class StubLive:
@@ -412,7 +488,7 @@ class ModeTests(AioHTTPTestCase):
                                                          recordings=SimpleNamespace(active=[])),
                                      connected=True, guide=lambda: None)
         live = StubLive()
-        api = NextPvr(settings, fetch_stub, live, [], ids=IdMap(None))
+        api = NextPvr(settings, fetch_stub, live, [], ids=IdMap(None), sessions=Sessions(PIN))
         return create_app(settings, fetch_stub, live, [], api)
 
     async def test_only_nextpvr(self):
