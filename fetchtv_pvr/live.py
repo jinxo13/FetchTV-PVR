@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import time
+from collections import deque
 from pathlib import Path
 
 import aiohttp
@@ -18,8 +19,9 @@ from pyfetchtv.api.json_objects.epg import Program
 from fetchtv_pvr.fetch import Booking, BookingFailed, FetchService, now_ms
 from fetchtv_pvr.lineup import LineupChannel
 from fetchtv_pvr.playback import BoxStream, box_range
-from fetchtv_pvr.ts import (PACKET_SIZE, PAT_PID, ContinuityRestamper, PacketAligner, PatRewriter, PcrJoiner,
-                            packet_pid)
+from fetchtv_pvr.ts import (PACKET_SIZE, PAT_PID, ContinuityRestamper, DataStreamFilter, PacketAligner, Pat,
+                            PatRewriter, PcrJoiner, packet_pid, parse_pmt, random_access,
+                            single_service_pmt_pid, video_pid)
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +34,9 @@ STOP_RACE_SECONDS = 3.0  # the end of a file and the box's stop event can arrive
 STOPPED_DRAIN_SECONDS = 2.0  # once a recording has stopped, wait this long for its last data
 RETRY_SECONDS = 15.0
 NEXT_BOOKING_GRACE = 60.0  # how long viewers wait for the next programme once the current one has ended
+BACKLOG_SECONDS = 6.0  # a viewer joining a running channel starts this far back: ffmpeg probes 5 s of a stream
+MAX_BACKLOG_BYTES = 24 * 1024 * 1024
+KEYFRAME_WAIT_SECONDS = 3.0  # a new viewer waits this long for a keyframe before starting at a PAT instead
 
 
 class LiveError(RuntimeError):
@@ -50,22 +55,28 @@ class TunersBusy(LiveError):
     pass
 
 
+Start = tuple[int, bytes]  # where a viewer can start in some packets: an offset, and what to send before it
+
+
 class Viewer:
-    """One client's stream: whole packets, starting at a PAT"""
+    """One client's stream: whole packets, starting at a keyframe (or failing that a PAT)"""
 
     def __init__(self):
         self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(VIEWER_QUEUE_CHUNKS)
         self.started = False
         self.closed = False
+        self.created = time.monotonic()
 
-    def offer(self, packets: bytes, pat_offset: int | None) -> bool:
-        """Queue packets; False if the viewer is too slow and has been closed"""
+    def offer(self, packets: bytes, start: Start | None) -> bool:
+        """Queue packets (once started, all of them; before that, from start if given); False if the viewer is
+        too slow and has been closed"""
         if self.closed:
             return False
         if not self.started:
-            if pat_offset is None:
+            if start is None:
                 return True
-            packets = packets[pat_offset:]
+            offset, prefix = start
+            packets = prefix + packets[offset:]
             self.started = True
         try:
             self.queue.put_nowait(packets)
@@ -100,11 +111,101 @@ def first_pat_offset(packets: bytes) -> int | None:
     return None
 
 
+class _Piece:
+    """Part of the stream that starts at a keyframe, with the PAT and PMT to send before it"""
+
+    def __init__(self, arrived: float, prefix: bytes):
+        self.arrived = arrived
+        self.prefix = prefix
+        self.data = bytearray()
+
+
+class StartPoints:
+    """
+    Finds where viewers can start (a keyframe of the video, after copies of the latest PAT and PMT), and keeps the
+    last few seconds of the stream from such a point for viewers who join later.
+
+    A live stream arrives in real time, and players read seconds of it before they start (ffmpeg probes 5 s).
+    A viewer joining a running channel gets the kept seconds at once instead of waiting for them, and nobody
+    gets the undecodable part before a keyframe. The copies of the PAT and PMT carry the continuity counters of
+    the ones last sent, so the next real ones follow on from them.
+    """
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._pieces: deque[_Piece] = deque()
+        self._size = 0
+        self._pat: bytes | None = None
+        self._pmt: bytes | None = None
+        self._pmt_pid: int | None = None
+        self.video_pid: int | None = None
+
+    def feed(self, packets: bytes) -> Start | None:
+        """Take the next packets; returns the first place in them where a viewer can start, if any"""
+        now = self._clock()
+        first: Start | None = None
+        piece_start = 0
+        view = memoryview(packets)
+        for offset in range(0, len(packets) - PACKET_SIZE + 1, PACKET_SIZE):
+            packet = view[offset:offset + PACKET_SIZE]
+            pid = packet_pid(packet)
+            if pid == PAT_PID and packet[1] & 0x40:
+                self._read_pat(packet)
+            elif pid == self._pmt_pid and packet[1] & 0x40:
+                self._read_pmt(packet)
+            elif pid == self.video_pid and random_access(packet) and self._pat and self._pmt:
+                self._keep(packets[piece_start:offset])
+                piece_start = offset
+                prefix = self._pat + self._pmt
+                self._pieces.append(_Piece(now, prefix))
+                if first is None:
+                    first = offset, prefix
+        self._keep(packets[piece_start:])
+        self._trim(now)
+        return first
+
+    def backlog(self) -> bytes:
+        """The kept stream, for a viewer joining now (empty if none is kept)"""
+        if not self._pieces:
+            return b''
+        return self._pieces[0].prefix + b''.join(bytes(piece.data) for piece in self._pieces)
+
+    def _read_pat(self, packet: memoryview) -> None:
+        pat = Pat.parse(packet)
+        if pat is None:
+            return
+        self._pat = bytes(packet)
+        pmt_pid = single_service_pmt_pid(pat)
+        if pmt_pid != self._pmt_pid:
+            self._pmt_pid, self._pmt, self.video_pid = pmt_pid, None, None
+
+    def _read_pmt(self, packet: memoryview) -> None:
+        streams = parse_pmt(packet)
+        if streams is not None:
+            self._pmt = bytes(packet)
+            self.video_pid = video_pid(streams)
+
+    def _keep(self, packets: bytes) -> None:
+        if packets and self._pieces:
+            self._pieces[-1].data += packets
+            self._size += len(packets)
+
+    def _trim(self, now: float) -> None:
+        """Keep the newest piece that is at least BACKLOG_SECONDS old and those after it, within the size limit"""
+        pieces = self._pieces
+        while len(pieces) > 1 and (pieces[1].arrived <= now - BACKLOG_SECONDS or self._size > MAX_BACKLOG_BYTES):
+            self._size -= len(pieces.popleft().data)
+        if self._size > MAX_BACKLOG_BYTES:  # one keyframe interval bigger than the limit: keep nothing
+            pieces.clear()
+            self._size = 0
+
+
 class _Output:
     """What is done to a channel's packets before viewers get them"""
 
     def __init__(self, rewriter: PatRewriter, joiner: PcrJoiner, restamper: ContinuityRestamper):
         self._rewriter = rewriter
+        self._filter = DataStreamFilter()
         self._joiner = joiner
         self._restamper = restamper
 
@@ -113,7 +214,8 @@ class _Output:
         self._restamper.start_join()
 
     def process(self, packets: bytes) -> bytes:
-        return self._restamper.process(self._joiner.filter(self._rewriter.process(packets)))
+        packets = self._filter.process(self._rewriter.process(packets))
+        return self._restamper.process(self._joiner.filter(packets))
 
 
 async def _next_chunk(content: aiohttp.StreamReader, stopped: asyncio.Event) -> bytes:
@@ -150,6 +252,7 @@ class LiveChannel:
         self.programme: Program | None = None
         self.started_at = time.time()
         self.bytes_sent = 0
+        self._starts = StartPoints()
 
     @property
     def viewer_count(self) -> int:
@@ -168,6 +271,9 @@ class LiveChannel:
             self._idle_timer.cancel()
             self._idle_timer = None
         viewer = Viewer()
+        backlog = self._starts.backlog()
+        if backlog:
+            viewer.offer(backlog, (0, b''))
         self._viewers.add(viewer)
         return viewer
 
@@ -308,11 +414,22 @@ class LiveChannel:
         if not packets:
             return
         self.bytes_sent += len(packets)
-        pat_offset = first_pat_offset(packets) if any(not v.started for v in self._viewers) else None
-        too_slow = [viewer for viewer in self._viewers if not viewer.offer(packets, pat_offset)]
+        start = self._starts.feed(packets)
+        too_slow = [viewer for viewer in self._viewers
+                    if not viewer.offer(packets, self._start_for(viewer, packets, start))]
         for viewer in too_slow:
             logger.warning('A viewer of %s fell too far behind and was disconnected', self.channel.name)
             self._viewers.discard(viewer)
+
+    def _start_for(self, viewer: Viewer, packets: bytes, keyframe: Start | None) -> Start | None:
+        """Where a viewer not yet started starts in the packets being sent: at a keyframe; at a PAT if the video
+        cannot be found or no keyframe came within KEYFRAME_WAIT_SECONDS"""
+        if viewer.started or keyframe is not None:
+            return keyframe
+        if self._starts.video_pid is None or time.monotonic() - viewer.created >= KEYFRAME_WAIT_SECONDS:
+            offset = first_pat_offset(packets)
+            return None if offset is None else (offset, b'')
+        return None
 
 
 class LiveManager:

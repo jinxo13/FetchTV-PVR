@@ -1,7 +1,7 @@
 import unittest
 
 from fetchtv_pvr import ts
-from tests.tsdata import MULTIPLEX_PAT, packet, pat_packet, pcr_packet, pmt_packet
+from tests.tsdata import MULTIPLEX_PAT, keyframe_packet, packet, pat_packet, pcr_packet, pmt_packet
 
 
 class CrcTests(unittest.TestCase):
@@ -182,6 +182,69 @@ class StreamCheckTests(unittest.TestCase):
         broken[20] ^= 0xFF
         self.assertIsNone(ts.parse_pmt(bytes(broken)))
         self.assertIsNone(ts.parse_pmt(pat_packet(MULTIPLEX_PAT)))
+
+
+SERVICE_PAT = [(0, 16), (709, 263)]
+STREAMS = [(0x1B, 515), (0x03, 652), (0x06, 579), (0x05, 5500), (0x0B, 5501)]
+
+
+class DataStreamFilterTests(unittest.TestCase):
+    def test_data_streams_leave_the_pmt_and_their_packets_are_dropped(self):
+        stream = (pat_packet(SERVICE_PAT) + pmt_packet(263, 709, STREAMS, continuity=9) + packet(5500, b'app')
+                  + packet(515, b'video') + packet(5501, b'carousel') + packet(652, b'audio'))
+        out = ts.DataStreamFilter().process(stream)
+        packets = [bytes(p) for p in ts.iter_packets(out)]
+        self.assertEqual(ts.parse_pmt(packets[1]), STREAMS[:3])
+        self.assertEqual(packets[1][3] & 0x0F, 9)  # continuity counter kept
+        self.assertEqual(packets[2:], [packet(515, b'video'), packet(652, b'audio')])
+
+    def test_repeated_pmts_reuse_the_rewrite(self):
+        data_filter = ts.DataStreamFilter()
+        first = data_filter.process(pat_packet(SERVICE_PAT) + pmt_packet(263, 709, STREAMS, continuity=1))
+        again = data_filter.process(pmt_packet(263, 709, STREAMS, continuity=2))
+        self.assertEqual(again[4:], first[ts.PACKET_SIZE + 4:])
+        self.assertEqual(again[3] & 0x0F, 2)
+
+    def test_nothing_to_drop_leaves_the_stream_alone(self):
+        stream = pat_packet(SERVICE_PAT) + pmt_packet(263, 709, STREAMS[:3]) + packet(515)
+        self.assertEqual(ts.DataStreamFilter().process(stream), stream)
+
+    def test_the_pcr_pid_is_never_dropped(self):
+        streams = [(0x05, 600), (0x1B, 515)]  # pmt_packet makes the first stream the PCR PID
+        stream = pat_packet(SERVICE_PAT) + pmt_packet(263, 709, streams) + packet(600)
+        self.assertEqual(ts.DataStreamFilter().process(stream), stream)
+
+    def test_several_services_are_left_alone(self):
+        stream = pat_packet(MULTIPLEX_PAT) + pmt_packet(263, 709, STREAMS) + packet(5500)
+        self.assertEqual(ts.DataStreamFilter().process(stream), stream)
+
+    def test_damaged_or_awkward_pmts_are_left_alone(self):
+        data_filter = ts.DataStreamFilter()
+        data_filter.process(pat_packet(SERVICE_PAT))
+        damaged = bytearray(pmt_packet(263, 709, STREAMS))
+        damaged[30] ^= 0xFF
+        continued = bytearray(pmt_packet(263, 709, STREAMS))
+        continued[4] = 1  # a pointer field: the packet starts with the end of an earlier section
+        for pmt in (bytes(damaged), bytes(continued), keyframe_packet(263)):
+            self.assertEqual(data_filter.process(pmt), pmt)
+
+    def test_a_damaged_pat_keeps_the_service(self):
+        data_filter = ts.DataStreamFilter()
+        data_filter.process(pat_packet(SERVICE_PAT) + pmt_packet(263, 709, STREAMS))
+        damaged = bytearray(pat_packet(SERVICE_PAT))
+        damaged[12] ^= 0xFF
+        self.assertEqual(data_filter.process(bytes(damaged) + packet(5500)), bytes(damaged))
+        data_filter.process(pat_packet([(0, 16), (710, 264)]))  # another service: start again
+        self.assertEqual((data_filter.pmt_pid, data_filter.dropped), (264, set()))
+
+    def test_random_access(self):
+        self.assertTrue(ts.random_access(keyframe_packet(515)))
+        self.assertFalse(ts.random_access(packet(515)))
+        self.assertFalse(ts.random_access(pcr_packet(515, 1000)))
+
+    def test_video_pid(self):
+        self.assertEqual(ts.video_pid(STREAMS), 515)
+        self.assertIsNone(ts.video_pid([(0x03, 652)]))
 
 
 if __name__ == '__main__':

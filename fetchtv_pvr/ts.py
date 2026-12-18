@@ -394,3 +394,99 @@ class StreamCheck:
     @property
     def audio(self) -> list[str]:
         return [STREAM_TYPES[t] for t, _ in self.streams if t in STREAM_TYPES and t not in VIDEO_STREAM_TYPES]
+
+
+DATA_STREAM_TYPES = {0x05, 0x0A, 0x0B, 0x0C, 0x0D, 0x86}  # private sections, DSM-CC, SCTE-35 cues
+
+
+def random_access(packet: bytes | memoryview) -> bool:
+    """True if the packet's adaptation field marks a point where decoding can start (a keyframe)"""
+    return bool(packet[3] & 0x20 and packet[4] and packet[5] & 0x40)
+
+
+def single_service_pmt_pid(pat: Pat) -> int | None:
+    """The PMT PID of a PAT that lists exactly one service, or None"""
+    pids = [pid for number, pid in pat.programs if number]
+    return pids[0] if len(pids) == 1 else None
+
+
+def video_pid(streams: list[tuple[int, int]]) -> int | None:
+    return next((pid for stream_type, pid in streams if stream_type in VIDEO_STREAM_TYPES), None)
+
+
+class DataStreamFilter:
+    """
+    Removes data streams (broadcasters' apps and carousels, cue tables) from a single service's PMT and drops
+    their packets.
+
+    No player uses them and ffmpeg cannot tell what they are, so before playing it reads 7 s of the stream
+    looking for their codec instead of 5 s. Live streams arrive in real time: that is 2 s more before playback.
+    A PAT that lists several services, or a PMT that does not fit in one packet, is left alone.
+    """
+
+    def __init__(self):
+        self.pmt_pid: int | None = None
+        self.dropped: set[int] = set()
+        self._source: bytes | None = None
+        self._replacement: bytes | None = None
+
+    def process(self, packets: bytes) -> bytes:
+        out = bytearray()
+        for packet in iter_packets(packets):
+            pid = packet_pid(packet)
+            if pid == PAT_PID and packet[1] & 0x40:
+                self._pat(packet)
+            elif pid == self.pmt_pid and packet[1] & 0x40:
+                out += self._pmt(bytes(packet))
+                continue
+            elif pid in self.dropped:
+                continue
+            out += packet
+        return bytes(out)
+
+    def _pat(self, packet: memoryview) -> None:
+        pat = Pat.parse(packet)
+        if pat is None:  # damaged: keep what the last good one said
+            return
+        pmt_pid = single_service_pmt_pid(pat)
+        if pmt_pid != self.pmt_pid:
+            self.pmt_pid = pmt_pid
+            self.dropped = set()
+            self._source = self._replacement = None
+
+    def _pmt(self, packet: bytes) -> bytes:
+        if packet[4:] == self._source:
+            return packet[:4] + self._replacement
+        replacement = self._rewrite(packet)
+        if replacement is None:
+            return packet
+        self._source, self._replacement = packet[4:], replacement
+        return packet[:4] + replacement
+
+    def _rewrite(self, packet: bytes) -> bytes | None:
+        """The packet's payload with the data streams taken out, or None to leave the packet as it is"""
+        if packet[3] & 0x20 or packet[4] != 0:  # an adaptation field or a section continued from before
+            return None
+        section = _psi_section(packet, 0x02)
+        if section is None:
+            return None
+        pcr_pid = ((section[8] & 0x1F) << 8) | section[9]
+        position = 12 + (((section[10] & 0x0F) << 8) | section[11])
+        kept, dropped = bytearray(section[8:position]), set()
+        while position + 5 <= len(section) - 4:
+            end = position + 5 + (((section[position + 3] & 0x0F) << 8) | section[position + 4])
+            stream_type = section[position]
+            pid = ((section[position + 1] & 0x1F) << 8) | section[position + 2]
+            if stream_type in DATA_STREAM_TYPES and pid != pcr_pid:
+                dropped.add(pid)
+            else:
+                kept += section[position:end]
+            position = end
+        self.dropped = dropped
+        if not dropped:
+            return packet[4:]
+        length = 5 + len(kept) + 4
+        rewritten = bytes([0x02, (section[1] & 0xF0) | (length >> 8), length & 0xFF]) + section[3:8] + kept
+        rewritten += crc32_mpeg(rewritten).to_bytes(4, 'big')
+        payload = b'\x00' + rewritten
+        return payload + b'\xff' * (PACKET_SIZE - 4 - len(payload))

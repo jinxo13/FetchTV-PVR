@@ -11,10 +11,10 @@ from aiohttp.test_utils import TestServer
 from fetchtv_pvr import live
 from fetchtv_pvr.fetch import now_ms
 from fetchtv_pvr.guide import Guide
-from fetchtv_pvr.live import LiveError, LiveManager, NoProgramme, TunersBusy, Viewer, first_pat_offset
+from fetchtv_pvr.live import LiveError, LiveManager, NoProgramme, StartPoints, TunersBusy, Viewer, first_pat_offset
 from fetchtv_pvr.ts import PACKET_SIZE, Pat, iter_packets, packet_pid, read_pcr
 from tests.fakes import FakeFetch, epg, lineup_channel, row
-from tests.tsdata import MULTIPLEX_PAT, packet, pat_packet, pcr_packet
+from tests.tsdata import MULTIPLEX_PAT, keyframe_packet, packet, pat_packet, pcr_packet, pmt_packet
 
 MINUTE = 60_000
 NULL_PACKET = packet(0x1FFF)
@@ -115,6 +115,24 @@ class StreamTests(LiveTestCase):
         self.assertEqual(json.loads(self.state_file.read_text())['recordings'],
                          [{'recording_id': 1, 'program_id': '1'}])
         self.assertEqual([r for r in self.box.requests if r[0] == 1][:3], [(1, 'bytes=0-')] * 3)
+
+    async def test_viewers_start_at_a_keyframe_and_later_ones_get_the_backlog(self):
+        self.box.hold_open.add(1)
+        self.box.files[1] = stream_of(pat_packet(SERVICE_PAT), packet(515, b'mid-picture'), gop(0), gop(1))
+        channel, first = await self.manager.watch(lineup_channel())
+        received = await collect(first, 2 * len(gop(0)))
+        self.assertEqual(received, gop(0) + gop(1))
+        _, second = await self.manager.watch(lineup_channel())
+        self.assertEqual(await collect(second, 2 * len(gop(0)), seconds=0.5), gop(0) + gop(1))
+        self.assertEqual(channel.viewer_count, 2)
+
+    async def test_a_viewer_starts_at_a_pat_when_no_keyframe_comes(self):
+        self.box.hold_open.add(1)
+        no_keyframes = stream_of(pat_packet(SERVICE_PAT), pmt_packet(263, 709, SERVICE_PMT), packet(515, b'v'))
+        self.box.files[1] = no_keyframes
+        with patch.object(live, 'KEYFRAME_WAIT_SECONDS', 0):
+            _, viewer = await self.manager.watch(lineup_channel())
+            self.assertEqual(await collect(viewer, len(no_keyframes)), no_keyframes)
 
     async def test_early_end_resumes_with_a_range_request(self):
         data = stream_of(pat_packet(MULTIPLEX_PAT), *(packet(515, bytes([i])) for i in range(10)))
@@ -253,15 +271,75 @@ class ManagerTests(LiveTestCase):
         self.assertEqual(self.fetch.released, [])
 
 
+SERVICE_PAT = [(709, 263)]  # as the channel rewrites it
+SERVICE_PMT = [(0x1B, 515), (0x03, 652)]
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def gop(number: int, frames: int = 3) -> bytes:
+    """One keyframe interval: PAT, PMT, a keyframe, other video and audio"""
+    return stream_of(pat_packet(SERVICE_PAT, continuity=number), pmt_packet(263, 709, SERVICE_PMT, continuity=number),
+                     keyframe_packet(515, bytes([number])), *(packet(652 if i % 2 else 515) for i in range(frames)))
+
+
+class StartPointTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.starts = StartPoints(self.clock)
+
+    def test_a_start_is_a_keyframe_after_the_latest_pat_and_pmt(self):
+        self.assertIsNone(self.starts.feed(packet(515) + keyframe_packet(515)))  # no PAT or PMT seen yet
+        data = gop(4)
+        offset, prefix = self.starts.feed(data)
+        self.assertEqual(offset, 2 * PACKET_SIZE)
+        self.assertEqual(prefix, data[:2 * PACKET_SIZE])
+        self.assertEqual(self.starts.video_pid, 515)
+        self.assertEqual(self.starts.backlog(), data)
+
+    def test_backlog_starts_at_the_newest_keyframe_old_enough(self):
+        for number in range(8):  # one keyframe interval a second
+            self.starts.feed(gop(number))
+            self.clock.now += 1
+        backlog = self.starts.backlog()
+        # the last feed was at 1007; the newest piece at least 6 s old arrived at 1001
+        self.assertEqual(backlog, gop(1)[:2 * PACKET_SIZE] + b''.join(gop(n) for n in range(1, 8))[2 * PACKET_SIZE:])
+
+    def test_backlog_is_kept_within_its_size_limit(self):
+        with patch.object(live, 'MAX_BACKLOG_BYTES', 3 * len(gop(0))):
+            for number in range(5):
+                self.starts.feed(gop(number))
+            self.assertEqual(self.starts.backlog(), b''.join(gop(n) for n in range(2, 5)))
+            self.starts.feed(packet(515) * 20)  # one long keyframe interval: nothing is kept
+            self.assertEqual(self.starts.backlog(), b'')
+
+    def test_no_video_means_no_starts(self):
+        data = stream_of(pat_packet(SERVICE_PAT), pmt_packet(263, 709, [(0x03, 652)]), keyframe_packet(652))
+        self.assertIsNone(self.starts.feed(data))
+        self.assertIsNone(self.starts.video_pid)
+        self.assertEqual(self.starts.backlog(), b'')
+
+    def test_a_new_service_forgets_the_video(self):
+        self.starts.feed(gop(0))
+        self.starts.feed(pat_packet([(710, 264)]))
+        self.assertIsNone(self.starts.video_pid)
+
+
 class ViewerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_starts_at_a_pat(self):
+    async def test_starts_where_it_is_told_after_its_prefix(self):
         viewer = Viewer()
         self.assertTrue(viewer.offer(packet(515), None))
         self.assertTrue(viewer.queue.empty())
-        data = packet(515) + pat_packet(MULTIPLEX_PAT)
-        viewer.offer(data, first_pat_offset(data))
-        self.assertEqual(viewer.queue.get_nowait(), pat_packet(MULTIPLEX_PAT))
-        viewer.offer(packet(1), None)
+        data = packet(515) + keyframe_packet(515)
+        viewer.offer(data, (PACKET_SIZE, b'prefix'))
+        self.assertEqual(viewer.queue.get_nowait(), b'prefix' + keyframe_packet(515))
+        viewer.offer(packet(1), (0, b'ignored once started'))
         self.assertEqual(viewer.queue.get_nowait(), packet(1))
 
     async def test_slow_viewer_is_closed(self):

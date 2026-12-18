@@ -33,3 +33,9 @@ def pmt_packet(pid: int, program_number: int, streams, continuity: int = 0) -> b
     section += crc32_mpeg(section).to_bytes(4, 'big')
     header = bytes([SYNC_BYTE, 0x40 | (pid >> 8), pid & 0xFF, 0x10 | (continuity & 0x0F), 0x00])
     return (header + section + b'\xff' * PACKET_SIZE)[:PACKET_SIZE]
+
+
+def keyframe_packet(pid: int, payload: bytes = b'', continuity: int = 0) -> bytes:
+    """A packet that starts a PES and whose adaptation field sets the random access indicator"""
+    header = bytes([SYNC_BYTE, 0x40 | (pid >> 8), pid & 0xFF, 0x30 | (continuity & 0x0F), 1, 0x40])
+    return (header + payload + b'\xff' * PACKET_SIZE)[:PACKET_SIZE]

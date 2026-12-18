@@ -264,6 +264,32 @@ Jellyfin 12.4 with its NextPVR plugin (version 15):
   the HDHomeRun tuner, with about 10 s to open (most of it Jellyfin probing).
 - A recording that live TV made and the user then schedules is kept: live TV's clean-up leaves it.
 
+## Live TV start-up time (18 Dec 2026)
+
+Measured with jellyfin-ffmpeg's ffprobe against the server, and with Jellyfin's NextPVR plugin (15–20 s from
+pressing play to a picture before the changes below):
+
+- **Where the time goes.** Jellyfin opens the plugin's stream, waits a fixed 3 s, then probes with
+  `ffprobe -analyzeduration 3000000 -probesize 1G`. Booking takes about 2.2 s; the box then takes 0.5–4 s more
+  before the new recording returns data (the 404 period). The probe reads 3 s of stream, which arrives in real
+  time. Only then does the player open its own connection, which also has to read seconds of stream before
+  it plays. Jellyfin sometimes reuses an earlier probe of the channel and skips it.
+- **Keyframes.** On the channels checked, the video has a keyframe about every 1.1–1.3 s, each marked with the
+  random access indicator in the adaptation field and carrying an SPS. A recording does not start at one:
+  its first second or so cannot be decoded.
+- **Data streams.** Some services carry a private-sections stream (stream type 5, broadcaster app data) that
+  ffmpeg cannot identify. With its default settings ffprobe then reads 7 s of stream instead of 5 s (8.6 s
+  against 4.3 s of real time on one channel). Jellyfin's explicit 3 s window is not affected.
+- **Changes made.** The server takes data streams (types 0x05, 0x0A–0x0D, 0x86) out of the PMT and drops their
+  packets; it starts every viewer at a keyframe (after copies of the latest PAT and PMT); and it keeps the last
+  6 s of each live channel from a keyframe, so a viewer joining a running channel (Jellyfin's player after its
+  probe, a second client, a quick return to the channel) gets them at once. Default ffprobe as the first
+  viewer: 10.6 s → 8.4 s; joining a running channel: 8.0 s → 0.1 s; 0 continuity errors.
+- **Not changeable here:** Jellyfin's 3 s wait, the booking, the box's 404 period and the 3 s probe window.
+- **Sessions after a restart.** NextPVR sessions live in memory. After the server restarts, the plugin can keep
+  using its old session id (it stores one in its settings) and live TV gets 401 until the plugin logs in again
+  (seen once only after restarting Jellyfin). Keeping sessions across restarts would avoid it.
+
 ## Proxy architecture (planned)
 
 Single container, Python (asyncio), built on pyfetchtv:
