@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 64 * 1024
 VIEWER_QUEUE_CHUNKS = 256  # about 16 MB per viewer before a slow viewer is dropped
-PLAYABLE_TIMEOUT = 45.0  # a new recording's URL returns 404 for a few seconds
+PLAYABLE_TIMEOUT = 15.0  # a new recording's URL returns 404 for 0.5-4 s; one the box never records stays 404
 READ_TIMEOUT = 30.0
 NEXT_LEAD_MS = 120_000  # book the next programme this long before it starts
 STOP_RACE_SECONDS = 3.0  # the end of a file and the box's stop event can arrive in either order
@@ -258,6 +258,11 @@ class LiveChannel:
     def viewer_count(self) -> int:
         return len(self._viewers)
 
+    @property
+    def idle(self) -> bool:
+        """Its viewers have all left, and it is waiting out its grace period"""
+        return self._idle_timer is not None
+
     async def start(self) -> None:
         guide = self._fetch.guide()
         programme = guide.at(self.channel.epg_id, now_ms()) if guide else None
@@ -442,6 +447,7 @@ class LiveManager:
         self._state_file = state_file
         self._channels: dict[str, LiveChannel] = {}
         self._starting: dict[str, asyncio.Future] = {}
+        self._stopping: dict[str, asyncio.Future] = {}  # channels whose recordings are being released
         self._owned: dict[int, Booking] = {}  # recordings made here, saved so a crash does not leave them
         self._tasks: set[asyncio.Task] = set()
         self.http: aiohttp.ClientSession | None = None
@@ -487,6 +493,7 @@ class LiveManager:
         return live, live.add_viewer()
 
     async def _start(self, channel: LineupChannel) -> LiveChannel:
+        await self._free_tuners()
         if len(self._channels) + len(self._starting) > self.tuner_count:
             raise TunersBusy(f'All {self.tuner_count} tuners are in use')
         live = LiveChannel(self, channel)
@@ -494,11 +501,41 @@ class LiveManager:
         self._channels[channel.channel_id] = live
         return live
 
+    async def _free_tuners(self) -> None:
+        """
+        Before booking another channel, stop the channels nobody is watching and wait for every release.
+
+        The box takes a booking only while it has a tuner for that multiplex (while it is awake and recording
+        something itself it may have only two), and sometimes accepts one it then never records. A channel
+        kept for a returning viewer must not take the tuner a viewer is asking for now, and a channel being
+        stopped must be gone (its recording deleted) before the same programme is booked again.
+        """
+        idle = [live for live in self._channels.values() if live.idle]
+        for live in idle:
+            self._begin_stop(live)
+        if self._stopping:
+            await asyncio.gather(*(asyncio.shield(task) for task in self._stopping.values()),
+                                 return_exceptions=True)
+
+    def _begin_stop(self, live: LiveChannel) -> asyncio.Future | None:
+        """Take a channel off the running list and start releasing it; None if it was not running"""
+        channel_id = live.channel.channel_id
+        if self._channels.get(channel_id) is not live:
+            return None
+        del self._channels[channel_id]
+        logger.info('Stopping live TV on %s', live.channel.name)
+        task = self.background(live.stop())
+        self._stopping[channel_id] = task
+        task.add_done_callback(lambda done: self._stopping.pop(channel_id, None)
+                               if self._stopping.get(channel_id) is done else None)
+        return task
+
     async def stop(self, live: LiveChannel) -> None:
-        if self._channels.get(live.channel.channel_id) is live:
-            del self._channels[live.channel.channel_id]
-            logger.info('Stopping live TV on %s', live.channel.name)
-        await live.stop()
+        task = self._begin_stop(live) or self._stopping.get(live.channel.channel_id)
+        if task is not None:
+            await asyncio.shield(task)
+        else:
+            await live.stop()
 
     # ---- recordings left behind by a crash ----
     def track(self, booking: Booking) -> None:

@@ -96,6 +96,11 @@ Live TV = record the programme on now and stream the growing file:
 - `tuners_available=3`, `max_recordings=6`. Recording works per multiplex: 5 recordings on 3 multiplexes
   worked (ABC TV + ABC Kids + ABC NEWS share one). A 4th multiplex was refused (`RECORD_PROGRAM_FAILURE` in
   0.7 s). The box's own TV uses a separate tuner.
+- That was measured with the box in standby. On 18 Dec 2026, with the box awake and recording one programme
+  itself, it took recordings on only **two** multiplexes: a third was refused (`RECORD_PROGRAM_FAILURE`) or,
+  more often, accepted and then never recorded (its file stays 404, with no failure event). Live TV therefore
+  stops channels nobody is watching before it books another, waits for a channel's release before booking it
+  again, and gives up on a recording that is not playable after 15 s.
 - Channels on the same multiplex have identical PAT programme lists, which can be used for tuner planning.
 
 ## Control API (pyfetchtv) timings

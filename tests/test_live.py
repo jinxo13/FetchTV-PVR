@@ -239,6 +239,56 @@ class ManagerTests(LiveTestCase):
         self.assertIs(again, channel)
         self.assertEqual(self.manager.channels, [channel])
 
+    def record_order(self, release_seconds: float = 0.0) -> list[str]:
+        """Note bookings and releases in order (releases taking a while, as the box's do)"""
+        order: list[str] = []
+        book, release = self.fetch.book, self.fetch.release
+
+        async def booking(channel, programme):
+            result = await book(channel, programme)
+            order.append(f'book {result.recording_id}')
+            return result
+
+        async def releasing(bookings):
+            await asyncio.sleep(release_seconds)
+            await release(bookings)
+            order.extend(f'release {b.recording_id}' for b in bookings)
+
+        self.fetch.book, self.fetch.release = booking, releasing
+        return order
+
+    async def test_an_idle_channel_gives_its_tuner_to_a_new_one(self):
+        self.manager.idle_seconds = 60
+        order = self.record_order(release_seconds=0.05)
+        first, viewer = await self.manager.watch(lineup_channel())
+        first.remove_viewer(viewer)
+        self.assertTrue(first.idle)
+        second, _ = await self.manager.watch(lineup_channel(number='30', channel_id='other'))
+        self.assertEqual(self.manager.channels, [second])
+        self.assertEqual(order, ['book 1', 'release 1', 'book 2'])
+
+    async def test_channels_in_use_or_starting_keep_their_tuners(self):
+        self.manager.tuner_count = 3
+        await self.manager.watch(lineup_channel())
+        starting = await self.manager._start(lineup_channel(number='30', channel_id='other'))  # no viewer yet
+        self.assertFalse(starting.idle)
+        await self.manager.watch(lineup_channel(number='40', channel_id='third'))
+        self.assertEqual(len(self.manager.channels), 3)
+        self.assertEqual(self.fetch.released, [])
+
+    async def test_a_channel_starts_again_only_once_its_release_is_done(self):
+        order = self.record_order(release_seconds=0.05)
+        first, viewer = await self.manager.watch(lineup_channel())
+        first.remove_viewer(viewer)
+        stopping = asyncio.ensure_future(self.manager.stop(first))
+        await asyncio.sleep(0)
+        again, _ = await self.manager.watch(lineup_channel())
+        await stopping
+        self.assertIsNot(again, first)
+        self.assertEqual(order, ['book 1', 'release 1', 'book 2'])
+        await self.manager.stop(first)  # stopping a stopped channel again is harmless
+        self.assertEqual(order.count('release 1'), 1)
+
     async def test_tuner_limit(self):
         self.manager.tuner_count = 1
         await self.manager.watch(lineup_channel())
