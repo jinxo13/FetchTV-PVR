@@ -493,13 +493,14 @@ class ModeTests(AioHTTPTestCase):
 
     async def test_only_nextpvr(self):
         for path, status in (('/discover.json', 404), ('/lineup.json', 404), ('/guide.xml', 404),
-                             ('/service?method=session.initiate', 200), ('/health', 200)):
+                             ('/playlist.m3u', 404), ('/service?method=session.initiate', 200), ('/health', 200)):
             async with self.client.get(path) as response:
                 self.assertEqual(response.status, status, path)
         async with self.client.get('/') as response:
             page = await response.text()
         self.assertIn('NextPVR mode', page)
         self.assertNotIn('HDHomeRun tuner', page)
+        self.assertNotIn('playlist.m3u', page)
 
 
 if __name__ == '__main__':

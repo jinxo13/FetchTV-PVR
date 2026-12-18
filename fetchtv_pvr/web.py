@@ -23,6 +23,7 @@ from fetchtv_pvr.live import LiveError, LiveManager, TunersBusy
 logger = logging.getLogger(__name__)
 
 TS_CONTENT_TYPE = 'video/mp2t'
+PLAYLIST_CONTENT_TYPE = 'audio/x-mpegurl'
 GUIDE_CACHE_SECONDS = 300
 GUIDE_HISTORY_MS = 6 * 3600 * 1000  # keep programmes that ended in the last six hours
 # HDHomeRun error codes sent in X-HDHomeRun-Error
@@ -173,6 +174,41 @@ async def send_live(request: web.Request, channel: LineupChannel) -> web.StreamR
     return response
 
 
+# ---- playlists: a channel, or all of them, for a media player such as VLC ----
+def _m3u_text(value: str) -> str:
+    """value fit for one line of a playlist, and for a quoted attribute in it"""
+    return ' '.join(value.split()).replace('"', "'")
+
+
+def playlist_text(url: str, channels: list[LineupChannel]) -> str:
+    """An extended M3U playlist of channels' live streams"""
+    lines = ['#EXTM3U']
+    for channel in channels:
+        name = _m3u_text(channel.name)
+        logo = f' tvg-logo="{_m3u_text(channel.logo_url)}"' if channel.logo_url else ''
+        lines.append(f'#EXTINF:-1 tvg-chno="{_m3u_text(channel.number)}" tvg-name="{name}"{logo},'
+                     f'{_m3u_text(channel.number)} {name}')
+        lines.append(f'{url}/auto/v{channel.number}')
+    return '\n'.join(lines) + '\n'
+
+
+def _playlist_response(text: str, name: str) -> web.Response:
+    filename = re.sub(r'[^A-Za-z0-9 ._-]', '', name).strip() or 'channels'
+    return web.Response(text=text, content_type=PLAYLIST_CONTENT_TYPE, charset='utf-8',
+                        headers={'Content-Disposition': f'attachment; filename="{filename}.m3u"'})
+
+
+async def channel_playlist(request: web.Request) -> web.Response:
+    channel = find_channel(request, request.match_info['number'])
+    if channel is None:
+        raise web.HTTPNotFound(text='Unknown channel')
+    return _playlist_response(playlist_text(base_url(request), [channel]), f'{channel.number} {channel.name}')
+
+
+async def all_playlist(request: web.Request) -> web.Response:
+    return _playlist_response(playlist_text(base_url(request), request.app[LINEUP]), 'channels')
+
+
 # ---- guide ----
 async def guide_xml(request: web.Request) -> web.Response:
     guide = request.app[FETCH].guide()
@@ -221,9 +257,13 @@ async def index(request: web.Request) -> web.Response:
         f"<tr><td>{html.escape(item['number'])}</td><td>{html.escape(item['name'])}</td>"
         f"<td>{html.escape(item['programme'] or '')}</td><td>{item['viewers']}</td>"
         f"<td>{item['megabytes_sent']}</td></tr>" for item in status['live']) or '<tr><td colspan="5">None</td></tr>'
+    playable = request.app[SETTINGS].hdhomerun  # the streams and playlists come with the HDHomeRun front end
     channel_rows = ''.join(
         f'<tr><td>{html.escape(c.number)}</td><td>{html.escape(c.name)}</td><td>{html.escape(c.channel_id)}</td>'
-        f'<td><a href="/auto/v{html.escape(c.number)}">stream</a></td></tr>' for c in request.app[LINEUP])
+        f'<td>{_play_links(c) if playable else ""}</td></tr>' for c in request.app[LINEUP])
+    playlist = ('<p><a href="/playlist.m3u">All channels as a playlist</a>: opens in a media player such as VLC, '
+                'which then lists the channels. Browsers cannot play these streams themselves.</p>'
+                if playable else '')
     box = status['box']
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>{html.escape(request.app[SETTINGS].friendly_name)}</title>
@@ -239,10 +279,17 @@ Guide: {status['guide_programmes']} programmes.</p>
 <h2>Watching ({len(status['live'])} of {status['tuners']} tuners)</h2>
 <table><tr><th>No.</th><th>Channel</th><th>Programme</th><th>Viewers</th><th>MB sent</th></tr>{live_rows}</table>
 <h2>Channels ({status['channels']})</h2>
+{playlist}
 <table><tr><th>No.</th><th>Name</th><th>Fetch id</th><th></th></tr>{channel_rows}</table>
 <p><small>FetchTV-PVR {__version__}. Not affiliated with Fetch TV.</small></p>
 </body></html>"""
     return web.Response(text=page, content_type='text/html')
+
+
+def _play_links(channel: LineupChannel) -> str:
+    number = html.escape(channel.number)
+    return (f'<a href="/play/{number}.m3u" title="Open in a media player">play</a> '
+            f'<a href="/auto/v{number}" title="The stream itself: copy it into a media player">stream</a>')
 
 
 def _setup_text(settings: Settings, url: str) -> str:
@@ -298,6 +345,8 @@ def _add_hdhomerun(app: web.Application) -> None:
         web.post('/lineup.post', lineup_post),
         web.get('/device.xml', device_xml),
         web.get(f'/auto/v{number}', stream, allow_head=False),  # HEAD must not start a recording
+        web.get(f'/play/{number}.m3u', channel_playlist),
+        web.get('/playlist.m3u', all_playlist),
         web.get(f'/tuner{{tuner:\\d}}/v{number}', stream, allow_head=False),
         web.get('/guide.xml', guide_xml),
         web.get('/xmltv.xml', guide_xml),
