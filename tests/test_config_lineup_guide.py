@@ -43,10 +43,18 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual([str(n) for n in settings.trusted_proxies], ['172.16.0.0/12', '10.0.0.5/32'])
         self.assertTrue(Settings.from_env(dict(CREDENTIALS, DISCOVERY='yes')).discovery)
 
+    def test_front_ends(self):
+        defaults = Settings.from_env(CREDENTIALS)
+        self.assertEqual((defaults.hdhomerun, defaults.nextpvr, defaults.nextpvr_pin), (True, False, '0000'))
+        settings = Settings.from_env(dict(CREDENTIALS, HDHOMERUN='no', NEXTPVR='yes', NEXTPVR_PIN=' 24680 '))
+        self.assertEqual((settings.hdhomerun, settings.nextpvr, settings.nextpvr_pin), (False, True, '24680'))
+        self.assertNotIn('24680', repr(settings))
+
     def test_errors(self):
         for env in ({}, {'ACTIVATION_CODE': 'x'}, dict(CREDENTIALS, PORT='abc'), dict(CREDENTIALS, PORT='0'),
                     dict(CREDENTIALS, BASE_URL='ftp://x'), dict(CREDENTIALS, DISCOVERY='maybe'),
-                    dict(CREDENTIALS, TRUSTED_PROXIES='caddy')):
+                    dict(CREDENTIALS, TRUSTED_PROXIES='caddy'), dict(CREDENTIALS, HDHOMERUN='no'),
+                    dict(CREDENTIALS, NEXTPVR_PIN='12'), dict(CREDENTIALS, NEXTPVR_PIN='abcd')):
             with self.subTest(env=env), self.assertRaises(ConfigError):
                 Settings.from_env(env)
 

@@ -15,6 +15,9 @@ services:
       PORT: ${PORT:-5004}
       BASE_URL: ${BASE_URL:-}
       DISCOVERY: ${DISCOVERY:-true}
+      HDHOMERUN: ${HDHOMERUN:-true}
+      NEXTPVR: ${NEXTPVR:-false}
+      NEXTPVR_PIN: ${NEXTPVR_PIN:-}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       TUNER_COUNT: ${TUNER_COUNT:-2}
       IDLE_SECONDS: ${IDLE_SECONDS:-20}

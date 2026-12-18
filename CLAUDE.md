@@ -17,11 +17,14 @@ which is git-ignored; read it too if it exists.
   - `live.py`: live TV sessions: book, stream the growing recording, chain/join the next programme, share
     between viewers, release recordings when idle; state file for crash cleanup.
   - `ts.py`: MPEG-TS: packet alignment, PAT rewrite, PCR join, continuity restamping.
+  - `nextpvr.py`: the NextPVR backend (v5 JSON API): sessions, channels, listings, the box's recordings,
+    scheduling, series, deletes; `ids.py` numbers Fetch's large ids for its clients.
+  - `playback.py`: reading the box's files exactly (null packets, packet-aligned ranges) and the recording proxy.
   - `guide.py` (guide index + XMLTV), `lineup.py` (channels.json / automatic), `web.py` (HTTP), `config.py`.
 - `tests/`: offline unittest suite (fakes of pyfetchtv and of the box's DLNA server).
 - `tools/sonar_scan.sh`, `tools/sonar_issues.py`: SonarQube scan and report. `tools/probe.py`: the original
   feasibility probe (reference only, excluded from Sonar).
-- `data/` (git-ignored): `channels.json`, `state.json`.
+- `data/` (git-ignored): `channels.json`, `state.json`, `nextpvr-ids.json`.
 
 ## Commands
 

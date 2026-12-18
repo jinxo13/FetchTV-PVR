@@ -17,6 +17,15 @@ from tests.fakes import FakeFetch, epg, lineup_channel, row
 from tests.tsdata import MULTIPLEX_PAT, packet, pat_packet, pcr_packet
 
 MINUTE = 60_000
+NULL_PACKET = packet(0x1FFF)
+BOX_BLOCK_PACKETS = 4
+
+
+def box_answer(data: bytes) -> bytes:
+    """data as the box sends it: a null packet before each block (it adds one about every 1 MiB while
+    recording; this fake adds one every few packets)"""
+    block = BOX_BLOCK_PACKETS * PACKET_SIZE
+    return b''.join(NULL_PACKET + data[i:i + block] for i in range(0, len(data), block)) or NULL_PACKET
 
 
 def stream_of(*parts: bytes) -> bytes:
@@ -47,7 +56,7 @@ class FakeBoxServer:
         end = self.cut_at.pop(recording_id, len(data)) if not start else len(data)
         response = web.StreamResponse(status=206 if start else 200)
         await response.prepare(request)
-        await response.write(data[start:end])
+        await response.write(box_answer(data[start:end]))
         if recording_id in self.hold_open:
             await asyncio.sleep(30)
         return response
@@ -105,7 +114,7 @@ class StreamTests(LiveTestCase):
         self.assertEqual(channel.programme.title, 'First')
         self.assertEqual(json.loads(self.state_file.read_text())['recordings'],
                          [{'recording_id': 1, 'program_id': '1'}])
-        self.assertEqual([r for r in self.box.requests if r[0] == 1][:3], [(1, ''), (1, ''), (1, '')])
+        self.assertEqual([r for r in self.box.requests if r[0] == 1][:3], [(1, 'bytes=0-')] * 3)
 
     async def test_early_end_resumes_with_a_range_request(self):
         data = stream_of(pat_packet(MULTIPLEX_PAT), *(packet(515, bytes([i])) for i in range(10)))
@@ -113,8 +122,9 @@ class StreamTests(LiveTestCase):
         self.box.cut_at[1] = 5 * PACKET_SIZE + 17  # not on a packet boundary
         _, viewer = await self.manager.watch(lineup_channel())
         received = await collect(viewer, len(data))
-        self.assertEqual(received[PACKET_SIZE:], data[PACKET_SIZE:])
-        self.assertIn((1, f'bytes={5 * PACKET_SIZE + 17}-'), self.box.requests)
+        self.assertEqual(received[PACKET_SIZE:], data[PACKET_SIZE:])  # nothing lost or repeated at the resume
+        # from the last whole packet read (the box's null packets are not counted)
+        self.assertIn((1, f'bytes={5 * PACKET_SIZE}-'), self.box.requests)
 
     async def test_next_programme_is_joined_by_pcr(self):
         self.fetch._guide = two_programme_guide(now_ms() + 1000)  # the next one is due: book it at once
@@ -156,10 +166,11 @@ class StreamTests(LiveTestCase):
             _, viewer = await self.manager.watch(lineup_channel())
             await collect(viewer, PACKET_SIZE)
             for _ in range(100):
-                if any(header for recording, header in self.box.requests if recording == 1):
+                if len([r for r in self.box.requests if r[0] == 1]) >= 2:
                     break
                 await asyncio.sleep(0.02)
-        self.assertIn((1, f'bytes={PACKET_SIZE}-'), self.box.requests)
+        requests = [r for r in self.box.requests if r[0] == 1][:2]
+        self.assertEqual(requests, [(1, 'bytes=0-'), (1, f'bytes={PACKET_SIZE}-')])
 
     async def test_next_booking_retries_then_gives_up(self):
         self.fetch._guide = two_programme_guide(now_ms() + 1000)

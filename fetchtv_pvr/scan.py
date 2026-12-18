@@ -32,6 +32,7 @@ from fetchtv_pvr.config import ConfigError, Settings
 from fetchtv_pvr.fetch import BOOK_TIMEOUT, Booking, BookingFailed, FetchError, FetchService, now_ms
 from fetchtv_pvr.lineup import LineupChannel, is_offerable
 from fetchtv_pvr.live import CHUNK_SIZE, PLAYABLE_TIMEOUT, LiveManager
+from fetchtv_pvr.playback import BoxStream, box_range
 from fetchtv_pvr.ts import PacketAligner, StreamCheck
 
 logger = logging.getLogger(__name__)
@@ -184,7 +185,8 @@ class Scanner:
         check, aligner = StreamCheck(service_id), PacketAligner()
         received, started = 0, time.monotonic()
         while (elapsed := time.monotonic() - started) < self.seconds:
-            headers = {'Range': f'bytes={received}-'} if received else {}
+            headers, _ = box_range(received)
+            stream = BoxStream()
             timeout = aiohttp.ClientTimeout(total=self.seconds - elapsed + 5, sock_connect=10)
             try:
                 async with self.manager.http.get(booking.url, headers=headers, timeout=timeout) as response:
@@ -192,6 +194,7 @@ class Scanner:
                         chunk = await response.content.read(CHUNK_SIZE)
                         if not chunk:
                             break
+                        chunk = stream.feed(chunk)
                         received += len(chunk)
                         check.feed(aligner.feed(chunk))
             except (TimeoutError, aiohttp.ClientError) as error:

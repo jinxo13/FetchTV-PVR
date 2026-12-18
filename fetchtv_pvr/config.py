@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -45,6 +46,17 @@ def _int(env: Mapping[str, str], name: str, default: int, minimum: int = 0) -> i
     return value
 
 
+def _front_ends(env: Mapping[str, str], hdhomerun: bool, nextpvr: bool) -> tuple[bool, bool, str]:
+    """HDHOMERUN and NEXTPVR (at least one on), and the NextPVR clients' PIN"""
+    hdhomerun, nextpvr = _bool(env, 'HDHOMERUN', hdhomerun), _bool(env, 'NEXTPVR', nextpvr)
+    if not hdhomerun and not nextpvr:
+        raise ConfigError('Turn on HDHOMERUN, NEXTPVR or both')
+    pin = env.get('NEXTPVR_PIN', '').strip() or '0000'
+    if not re.fullmatch(r'\d{4,12}', pin):
+        raise ConfigError('NEXTPVR_PIN must be 4 to 12 digits')
+    return hdhomerun, nextpvr, pin
+
+
 @dataclass(frozen=True)
 class Settings:
     activation_code: str = field(repr=False)
@@ -61,6 +73,9 @@ class Settings:
     timezone: str = 'Australia/Sydney'
     log_level: str = 'INFO'
     discovery: bool = True  # answer HDHomeRun discovery on UDP port 65001
+    hdhomerun: bool = True  # the HDHomeRun tuner and XMLTV guide (media servers record with their own DVR)
+    nextpvr: bool = False  # the NextPVR backend (recordings stay on the box; clients may delete any of them)
+    nextpvr_pin: str = field(default='0000', repr=False)  # NextPVR clients log in with this
     # Reverse proxies (e.g. Caddy) whose X-Forwarded-Proto/-Host headers are believed
     trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
 
@@ -82,6 +97,7 @@ class Settings:
         base_url = env.get('BASE_URL', '').strip().rstrip('/') or None
         if base_url and urlsplit(base_url).scheme not in ('http', 'https'):
             raise ConfigError('BASE_URL must start with http:// or https://')
+        hdhomerun, nextpvr, nextpvr_pin = _front_ends(env, cls.hdhomerun, cls.nextpvr)
         return cls(
             activation_code=code,
             pin=pin,
@@ -97,4 +113,7 @@ class Settings:
             log_level=(env.get('LOG_LEVEL', '').strip() or cls.log_level).upper(),
             discovery=_bool(env, 'DISCOVERY', cls.discovery),
             trusted_proxies=_networks(env, 'TRUSTED_PROXIES'),
+            hdhomerun=hdhomerun,
+            nextpvr=nextpvr,
+            nextpvr_pin=nextpvr_pin,
         )

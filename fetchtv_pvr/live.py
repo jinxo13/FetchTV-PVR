@@ -17,6 +17,7 @@ from pyfetchtv.api.json_objects.epg import Program
 
 from fetchtv_pvr.fetch import Booking, BookingFailed, FetchService, now_ms
 from fetchtv_pvr.lineup import LineupChannel
+from fetchtv_pvr.playback import BoxStream, box_range
 from fetchtv_pvr.ts import (PACKET_SIZE, PAT_PID, ContinuityRestamper, PacketAligner, PatRewriter, PcrJoiner,
                             packet_pid)
 
@@ -275,8 +276,10 @@ class LiveChannel:
             await asyncio.sleep(1)
 
     async def _read(self, booking: Booking, offset: int, send, stopped: asyncio.Event) -> int:
-        """Read the recording from offset until the connection ends; returns the new offset"""
-        headers = {'Range': f'bytes={offset}-'} if offset else {}
+        """Read the recording from offset (whole packets of data) until the connection ends; returns the new
+        offset. The box's null packets are dropped, so offsets count only the recording's data."""
+        headers, _ = box_range(offset)
+        stream = BoxStream()
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=10)
         try:
             async with self._manager.http.get(booking.url, headers=headers, timeout=timeout) as response:
@@ -285,8 +288,10 @@ class LiveChannel:
                 if response.status not in (200, 206):
                     raise LiveError(f'Recording {booking.recording_id} returned HTTP {response.status}')
                 while chunk := await _next_chunk(response.content, stopped):
-                    offset += len(chunk)
-                    send(chunk)
+                    data = stream.feed(chunk)
+                    if data:
+                        offset += len(data)
+                        send(data)
         except (TimeoutError, aiohttp.ClientError) as error:
             logger.info('Reading recording %s at %d: %s', booking.recording_id, offset, error or type(error))
         return offset
@@ -346,6 +351,11 @@ class LiveManager:
     @property
     def channels(self) -> list[LiveChannel]:
         return list(self._channels.values())
+
+    @property
+    def temporary_ids(self) -> set[int]:
+        """The recordings live TV made for itself (deleted when nobody watches)"""
+        return set(self._owned)
 
     async def watch(self, channel: LineupChannel) -> tuple[LiveChannel, Viewer]:
         """A viewer of a channel, starting the channel if needed"""
