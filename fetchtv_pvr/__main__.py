@@ -9,6 +9,7 @@ import sys
 from aiohttp import web
 
 from fetchtv_pvr import __version__
+from fetchtv_pvr.artwork import Artwork
 from fetchtv_pvr.config import ConfigError, Settings
 from fetchtv_pvr.discovery import DeviceInfo, device_id, direct_url, local_address_for, start_discovery
 from fetchtv_pvr.fetch import FetchError, FetchService
@@ -35,22 +36,25 @@ async def serve(settings: Settings, fetch: FetchService | None = None, stop: asy
     live = LiveManager(fetch, settings.tuner_count, settings.idle_seconds, settings.state_file)
     runner = None
     discovery = None
+    artwork = Artwork(settings.tmdb_api_key, settings.artwork_folder) if settings.tmdb_api_key else None
     try:
+        if artwork is not None:
+            artwork.open()
         channels = build_lineup(fetch.box.dvb_channels, settings.channels_file)
         await live.open()
         nextpvr = NextPvr(settings, fetch, live, channels) if settings.nextpvr else None
         if nextpvr is not None and settings.nextpvr_pin == '0000':
             logger.warning('The NextPVR backend uses the default PIN 0000: set NEXTPVR_PIN, because its '
                            'clients can delete any recording on the box')
-        runner = web.AppRunner(create_app(settings, fetch, live, channels, nextpvr), access_log=None)
+        runner = web.AppRunner(create_app(settings, fetch, live, channels, nextpvr, artwork), access_log=None)
         await runner.setup()
         await web.TCPSite(runner, settings.host, settings.port).start()
         if settings.hdhomerun and settings.discovery:
             discovery = await start_discovery(settings.host, discovery_info(settings, fetch))
         modes = ' and '.join(name for name, on in (('HDHomeRun', settings.hdhomerun), ('NextPVR', settings.nextpvr))
                              if on)
-        logger.info('FetchTV-PVR %s listening on port %d with %d channels (%s)', __version__, settings.port,
-                    len(channels), modes)
+        logger.info('FetchTV-PVR %s listening on port %d with %d channels (%s%s)', __version__, settings.port,
+                    len(channels), modes, ', TMDB artwork' if artwork is not None else '')
         if stop is None:
             stop = asyncio.Event()
             loop = asyncio.get_running_loop()
@@ -65,6 +69,8 @@ async def serve(settings: Settings, fetch: FetchService | None = None, stop: asy
         if runner is not None:
             await runner.cleanup()
         await fetch.close()
+        if artwork is not None:
+            await artwork.close()
 
 
 def main(argv: list[str] | None = None) -> int:

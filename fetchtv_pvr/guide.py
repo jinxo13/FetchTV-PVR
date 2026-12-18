@@ -5,7 +5,7 @@ import bisect
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, tzinfo, UTC
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 
 from pyfetchtv.api.json_objects.epg import Program
 
@@ -33,6 +33,11 @@ class Guide:
 
     def __len__(self) -> int:
         return sum(len(programmes) for programmes in self._programmes.values())
+
+    def all(self) -> Iterable[Program]:
+        """Every programme of every guide channel"""
+        for programmes in self._programmes.values():
+            yield from programmes
 
     def programmes(self, epg_id) -> list[Program]:
         return self._programmes.get(str(epg_id), [])
@@ -74,7 +79,7 @@ def _time(milliseconds: int, zone: tzinfo) -> str:
     return datetime.fromtimestamp(milliseconds / 1000, UTC).astimezone(zone).strftime(XMLTV_TIME)
 
 
-def _programme(tv: ET.Element, channel: LineupChannel, programme: Program, zone: tzinfo) -> None:
+def _programme(tv: ET.Element, channel: LineupChannel, programme: Program, zone: tzinfo, icon=None) -> None:
     element = ET.SubElement(tv, 'programme', {'start': _time(programme.start, zone),
                                               'stop': _time(programme.end, zone),
                                               'channel': channel.number})
@@ -90,14 +95,19 @@ def _programme(tv: ET.Element, channel: LineupChannel, programme: Program, zone:
         _text(element, 'episode-num', onscreen, system='onscreen')
     if programme.program_crid:
         _text(element, 'episode-num', programme.program_crid, system='crid')
+    picture = icon(programme) if icon is not None else None
+    if picture:
+        ET.SubElement(element, 'icon', {'src': picture})
     rating = RATINGS.get(programme.rating) if isinstance(programme.rating, int) else None
     if rating:
         rating_element = ET.SubElement(element, 'rating', {'system': 'ACMA'})
         _text(rating_element, 'value', rating)
 
 
-def to_xmltv(lineup: Iterable[LineupChannel], guide: Guide, zone: tzinfo, since_ms: int = 0) -> bytes:
-    """An XMLTV document for the lineup. Channel ids are the lineup's channel numbers (its GuideNumber)."""
+def to_xmltv(lineup: Iterable[LineupChannel], guide: Guide, zone: tzinfo, since_ms: int = 0,
+             icon: Callable[[Program], str | None] | None = None) -> bytes:
+    """An XMLTV document for the lineup. Channel ids are the lineup's channel numbers (its GuideNumber).
+    icon gives a programme's picture address, if any."""
     lineup = list(lineup)
     tv = ET.Element('tv', {'generator-info-name': 'FetchTV-PVR', 'source-info-name': 'Fetch TV'})
     for channel in lineup:
@@ -109,6 +119,6 @@ def to_xmltv(lineup: Iterable[LineupChannel], guide: Guide, zone: tzinfo, since_
     for channel in lineup:
         for programme in guide.programmes(channel.epg_id):
             if programme.end > since_ms:
-                _programme(tv, channel, programme, zone)
+                _programme(tv, channel, programme, zone, icon)
     ET.indent(tv, space=' ')
     return b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE tv SYSTEM "xmltv.dtd">\n' + ET.tostring(tv, 'utf-8')

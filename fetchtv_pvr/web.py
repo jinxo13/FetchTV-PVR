@@ -7,12 +7,14 @@ import ipaddress
 import logging
 import re
 import time
+from urllib.parse import urlencode, urlsplit
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
 from aiohttp import web
 
 from fetchtv_pvr import __version__, nextpvr as nextpvr_api
+from fetchtv_pvr.artwork import SKIP_GENRES, Artwork, ArtworkError, Hint, guide_hints, normalise, tmdb_link
 from fetchtv_pvr.config import Settings
 from fetchtv_pvr.discovery import device_id, direct_url
 from fetchtv_pvr.fetch import BookingFailed, FetchError, FetchService, now_ms
@@ -23,6 +25,7 @@ from fetchtv_pvr.live import LiveError, LiveManager, TunersBusy
 logger = logging.getLogger(__name__)
 
 TS_CONTENT_TYPE = 'video/mp2t'
+HTML_CONTENT_TYPE = 'text/html'
 PLAYLIST_CONTENT_TYPE = 'audio/x-mpegurl'
 GUIDE_CACHE_SECONDS = 300
 GUIDE_HISTORY_MS = 6 * 3600 * 1000  # keep programmes that ended in the last six hours
@@ -35,6 +38,10 @@ LIVE = web.AppKey('live', LiveManager)
 SETTINGS = web.AppKey('settings', Settings)
 LINEUP = web.AppKey('lineup', list)
 GUIDE_CACHE = web.AppKey('guide_cache', dict)
+ARTWORK = web.AppKey('artwork', Artwork)
+HINTS_CACHE = web.AppKey('hints_cache', dict)
+ARTWORK_PAGE_ROWS = 200
+TMDB_NOTICE = 'This product uses the TMDB API but is not endorsed or certified by TMDB.'
 
 
 FORWARDED_HOST = re.compile(r'(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?')
@@ -214,12 +221,133 @@ async def guide_xml(request: web.Request) -> web.Response:
     guide = request.app[FETCH].guide()
     if guide is None:
         return web.Response(status=503, text='The guide has not loaded yet')
-    cache = request.app[GUIDE_CACHE]
+    url = base_url(request)  # programme pictures are addresses on this server
+    cache = request.app[GUIDE_CACHE].setdefault(url, {})
     if cache.get('source') is not guide.source or time.monotonic() - cache.get('made', 0) > GUIDE_CACHE_SECONDS:
         zone = ZoneInfo(request.app[SETTINGS].timezone)
-        body = await asyncio.to_thread(to_xmltv, request.app[LINEUP], guide, zone, now_ms() - GUIDE_HISTORY_MS)
+        icon = _programme_icon(url) if ARTWORK in request.app else None
+        body = await asyncio.to_thread(to_xmltv, request.app[LINEUP], guide, zone, now_ms() - GUIDE_HISTORY_MS, icon)
         cache.update(source=guide.source, made=time.monotonic(), body=body)
     return web.Response(body=cache['body'], content_type='application/xml', charset='utf-8')
+
+
+def _programme_icon(url: str):
+    """The picture address of a guide programme, or None for the kinds that get no picture"""
+    def icon(programme) -> str | None:
+        if not programme.title or (programme.genre or '').casefold() in SKIP_GENRES:
+            return None
+        return f'{url}/artwork/poster?{urlencode({"title": programme.title})}'
+    return icon
+
+
+# ---- artwork ----
+def _hints(app: web.Application) -> dict[str, Hint]:
+    """What the guide and the recordings say about each title, worked out again when either changes"""
+    fetch = app[FETCH]
+    guide = fetch.guide()
+    cache = app[HINTS_CACHE]
+    stamp = (id(guide.source) if guide is not None else None, fetch.changed_at)
+    if cache.get('stamp') != stamp:
+        cache.update(stamp=stamp, hints=guide_hints(guide, list(fetch.box.recordings.items.values())))
+    return cache['hints']
+
+
+async def send_artwork(request: web.Request, title: str, kind: str) -> web.StreamResponse:
+    """The picture of a show or movie: 'poster' (portrait) or 'landscape'"""
+    artwork = request.app.get(ARTWORK)
+    if artwork is None or not title:
+        raise web.HTTPNotFound()
+    file = await artwork.image(title, kind, _hints(request.app).get(normalise(title)))
+    if file is None:
+        raise web.HTTPNotFound()
+    return web.FileResponse(file, headers={'Cache-Control': 'max-age=86400'})
+
+
+async def artwork_image(request: web.Request) -> web.StreamResponse:
+    return await send_artwork(request, request.query.get('title', ''), request.match_info['kind'])
+
+
+async def artwork_page(request: web.Request) -> web.Response:
+    return _artwork_page(request, request.query.get('q', ''))
+
+
+async def artwork_change(request: web.Request) -> web.StreamResponse:
+    """A correction from the artwork page: use a TMDB show or movie, no picture, or search again"""
+    origin = request.headers.get('Origin')
+    if origin and urlsplit(origin).netloc != urlsplit(base_url(request)).netloc:
+        raise web.HTTPForbidden(text='Changes come from this server\'s own page')
+    form = await request.post()
+    title, action = str(form.get('title', '')).strip(), form.get('action')
+    artwork = request.app[ARTWORK]
+    if not normalise(title):
+        return _artwork_page(request, '', 'Give the title as the guide shows it.', status=400)
+    if action == 'set':
+        try:
+            await artwork.set_match(title, str(form.get('reference', '')))
+        except ArtworkError as error:
+            return _artwork_page(request, title, str(error), status=400)
+    elif action == 'none':
+        artwork.set_none(title)
+    elif action == 'search':
+        artwork.forget(title)
+    else:
+        raise web.HTTPBadRequest(text='Unknown action')
+    raise web.HTTPSeeOther('/artwork?' + urlencode({'q': title}))
+
+
+def _artwork_page(request: web.Request, query: str, error: str = '', status: int = 200) -> web.Response:
+    entries = request.app[ARTWORK].entries()
+    wanted = normalise(query)
+    shown = [e for e in entries if wanted in e['key']][:ARTWORK_PAGE_ROWS]
+    rows = ''.join(_artwork_row(e) for e in shown) or '<tr><td colspan="4">Nothing yet</td></tr>'
+    message = f'<p class="error">{html.escape(error)}</p>' if error else ''
+    page = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Artwork</title>
+<style>body{{font-family:system-ui,sans-serif;margin:2rem;max-width:72rem}}
+table{{border-collapse:collapse}}
+td,th{{padding:.3rem .8rem;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}}
+img{{width:60px}}input[type=text]{{width:18rem}}.error{{color:#b00020}}</style>
+</head><body>
+<p><a href="/">Back</a></p>
+<h1>Artwork</h1>
+<p>Pictures come from TMDB, matched by title the first time a client asks for one. To correct a match, find the
+right show or movie on <a href="https://www.themoviedb.org/">themoviedb.org</a>, paste its address and choose
+<b>Use this</b>; <b>No picture</b> shows none; <b>Search again</b> forgets the match. Corrections are kept for good.
+Jellyfin keeps its own copy of a picture: after a correction, refresh that item's images in Jellyfin.</p>
+{message}
+<form method="get" action="/artwork"><input type="text" name="q" value="{html.escape(query)}"
+ placeholder="Find a title"> <button>Find</button> ({len(shown)} of {len(entries)} titles)</form>
+<h2>Add a correction</h2>
+<form method="post" action="/artwork"><input type="text" name="title" placeholder="Title, as the guide shows it"
+ value="{html.escape(query)}"> <input type="text" name="reference" placeholder="TMDB link">
+ <button name="action" value="set">Use this</button> <button name="action" value="none">No picture</button></form>
+<h2>Titles</h2>
+<table><tr><th></th><th>Title</th><th>Match</th><th>Change</th></tr>{rows}</table>
+<p><small>{TMDB_NOTICE}</small></p>
+</body></html>"""
+    response = web.Response(text=page, content_type=HTML_CONTENT_TYPE, status=status)
+    response.headers['Content-Security-Policy'] = ("default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; "
+                                                   "form-action 'self'")
+    return response
+
+
+def _artwork_row(entry: dict) -> str:
+    title = html.escape(entry.get('title', ''))
+    link = tmdb_link(entry)
+    if link:
+        year = f" ({html.escape(entry['year'])})" if entry.get('year') else ''
+        match = f'<a href="{html.escape(link)}">{html.escape(entry.get("name", ""))}{year}</a>'
+        picture = (f'<img loading="lazy" alt="" src="/artwork/poster?'
+                   f'{html.escape(urlencode({"title": entry.get("title", ""), "v": entry["tmdb"]}))}">')
+    else:
+        match, picture = 'No picture', ''
+    if entry.get('source') == 'user':
+        match += ' <small>(your choice)</small>'
+    change = (f'<form method="post" action="/artwork"><input type="hidden" name="title" value="{title}">'
+              '<input type="text" name="reference" placeholder="TMDB link"> '
+              '<button name="action" value="set">Use this</button> <button name="action" value="none">No picture'
+              '</button> <button name="action" value="search">Search again</button></form>')
+    return f'<tr><td>{picture}</td><td>{title}</td><td>{match}</td><td>{change}</td></tr>'
 
 
 # ---- status ----
@@ -265,6 +393,10 @@ async def index(request: web.Request) -> web.Response:
                 'which then lists the channels. Browsers cannot play these streams themselves.</p>'
                 if playable else '')
     box = status['box']
+    has_artwork = ARTWORK in request.app
+    artwork = (f'<h2>Artwork</h2><p>Show and movie pictures from TMDB: <a href="/artwork">see and correct the '
+               f'matches</a> ({len(request.app[ARTWORK].entries())} titles).</p>' if has_artwork else '')
+    notice = f' {TMDB_NOTICE}' if has_artwork else ''
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>{html.escape(request.app[SETTINGS].friendly_name)}</title>
 <style>body{{font-family:system-ui,sans-serif;margin:2rem;max-width:60rem}}
@@ -281,9 +413,10 @@ Guide: {status['guide_programmes']} programmes.</p>
 <h2>Channels ({status['channels']})</h2>
 {playlist}
 <table><tr><th>No.</th><th>Name</th><th>Fetch id</th><th></th></tr>{channel_rows}</table>
-<p><small>FetchTV-PVR {__version__}. Not affiliated with Fetch TV.</small></p>
+{artwork}
+<p><small>FetchTV-PVR {__version__}. Not affiliated with Fetch TV.{notice}</small></p>
 </body></html>"""
-    return web.Response(text=page, content_type='text/html')
+    return web.Response(text=page, content_type=HTML_CONTENT_TYPE)
 
 
 def _play_links(channel: LineupChannel) -> str:
@@ -309,14 +442,14 @@ def _setup_text(settings: Settings, url: str) -> str:
 async def security_headers(request: web.Request, handler):
     response = await handler(request)
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
-    if response.content_type == 'text/html':
+    if response.content_type == HTML_CONTENT_TYPE:
         response.headers.setdefault('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'")
         response.headers.setdefault('X-Frame-Options', 'DENY')
     return response
 
 
 def create_app(settings: Settings, fetch: FetchService, live: LiveManager, channels: list[LineupChannel],
-               nextpvr: nextpvr_api.NextPvr | None = None) -> web.Application:
+               nextpvr: nextpvr_api.NextPvr | None = None, artwork: Artwork | None = None) -> web.Application:
     """The web server, with the HDHomeRun front end if settings.hdhomerun, and NextPVR's if nextpvr is given"""
     app = web.Application(middlewares=[security_headers])
     app[SETTINGS] = settings
@@ -324,11 +457,19 @@ def create_app(settings: Settings, fetch: FetchService, live: LiveManager, chann
     app[LIVE] = live
     app[LINEUP] = channels
     app[GUIDE_CACHE] = {}
+    app[HINTS_CACHE] = {}
     app.add_routes([
         web.get('/', index),
         web.get('/status.json', status_json),
         web.get('/health', health),
     ])
+    if artwork is not None:
+        app[ARTWORK] = artwork
+        app.add_routes([
+            web.get('/artwork', artwork_page),
+            web.post('/artwork', artwork_change),
+            web.get('/artwork/{kind:poster|landscape}', artwork_image),
+        ])
     if settings.hdhomerun:
         _add_hdhomerun(app)
     if nextpvr is not None:

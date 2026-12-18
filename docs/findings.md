@@ -130,7 +130,15 @@ Live TV = record the programme on now and stream the growing file:
   warnings, flags, genre, series_link, episode_title, series_no, episode_no, series_id, program_id,
   series_crid, program_crid, episode_id, team1, team2, match_id, competition_id, sport_id, hashed_program_id.
 - No programme artwork. Channel logos come from
-  `static.fetchtv.com.au/v4/images/?image_url=...&size=WxH` (webp).
+  `static.fetchtv.com.au/v4/images/?image_url=...&size=WxH` (webp). Checked again 19 Dec 2026: `programslist`
+  returns the same fields whatever `extended` or `fields` asks for, its `catchup` part was empty, detail paths
+  (`/v2/epg/program/<id>` and similar) are 404, the VOD catalogue is Fetch's store, and neither the box's recordings
+  nor its DLNA items (no `albumArtURI`) carry a picture. The guide has no movie genre (movies come as Comedy,
+  Action & Adventure, Similar...) and `flags` does not mark them; season/episode numbers and length are the hints.
+  Pictures come from TMDB instead (`fetchtv_pvr/artwork.py`). Jellyfin's NextPVR plugin always asks for a
+  recording's picture with `channel.show.artwork&prefer=landscape&name=<title>`, and for guide programmes only with
+  its `GetEpisodeImage` setting on (poster, plus a landscape backdrop; a listing's `deferredartwork` URL replaces
+  the backdrop). Jellyfin's XMLTV reader takes a programme's `<icon src>`.
 - ~~No channel numbers~~ (corrected 17 Dec 2026): each `dvbChannels` entry in the box's `I_AM_ALIVE` data has
   `number` (the channel number the box shows, which is not always the broadcast channel number) and
   `source.dvb.triplet` = `original_network_id:transport_stream_id:service_id`.

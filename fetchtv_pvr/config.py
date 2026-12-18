@@ -76,12 +76,17 @@ class Settings:
     hdhomerun: bool = True  # the HDHomeRun tuner and XMLTV guide (media servers record with their own DVR)
     nextpvr: bool = False  # the NextPVR backend (recordings stay on the box; clients may delete any of them)
     nextpvr_pin: str = field(default='0000', repr=False)  # NextPVR clients log in with this
+    tmdb_api_key: str = field(default='', repr=False)  # TMDB API key or read access token: show and movie artwork
     # Reverse proxies (e.g. Caddy) whose X-Forwarded-Proto/-Host headers are believed
     trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
 
     @property
     def channels_file(self) -> Path:
         return self.data_dir / 'channels.json'
+
+    @property
+    def artwork_folder(self) -> Path:
+        return self.data_dir / 'artwork'
 
     @property
     def state_file(self) -> Path:
@@ -116,4 +121,5 @@ class Settings:
             hdhomerun=hdhomerun,
             nextpvr=nextpvr,
             nextpvr_pin=nextpvr_pin,
+            tmdb_api_key=env.get('TMDB_API_KEY', '').strip(),
         )

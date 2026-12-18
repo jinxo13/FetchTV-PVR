@@ -1,0 +1,297 @@
+"""Show and movie artwork from TMDB for the guide and the recordings.
+
+Fetch's guide and the box carry no programme images, so a title is looked up on TMDB the first time a client
+asks for its picture. The match (or the lack of one) and the images are kept in the artwork folder, and the
+user can correct a match from the /artwork page: a correction is kept for good.
+
+Matching is strict: a TMDB show or movie whose title is the programme's title, letter for letter once case,
+accents and punctuation are set aside. When both a show and a movie match, the programme's own details decide:
+season or episode numbers mean a show, a long programme without them a movie.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+
+import aiohttp
+
+logger = logging.getLogger(__name__)
+
+TMDB_API = 'https://api.themoviedb.org/3'
+TMDB_IMAGES = 'https://image.tmdb.org/t/p/'
+TMDB_SITE = 'https://www.themoviedb.org'
+KINDS = {'poster': ('poster_path', 'w500'), 'landscape': ('backdrop_path', 'w780')}
+SKIP_GENRES = frozenset({'news', 'sports'})  # generic titles ("10 News", "NBL"): a match would be a guess
+MOVIE_MINUTES = 75  # a programme this long without season or episode numbers is probably a movie
+NOT_FOUND_RETRY_SECONDS = 30 * 86400  # look again for a title TMDB did not have
+ERROR_RETRY_SECONDS = 3600  # after TMDB failed to answer, do not ask about that title again for this long
+LOOKUPS_AT_ONCE = 4
+REFERENCE = re.compile(r'(?:themoviedb\.org/)?(tv|movie)/(\d+)', re.IGNORECASE)
+
+
+class ArtworkError(Exception):
+    """TMDB could not be asked, or refused (the message never holds the API key)"""
+
+
+def normalise(title: str) -> str:
+    """A title as compared: lower case, no accents or punctuation, '&' as 'and', single spaces"""
+    text = unicodedata.normalize('NFKD', title or '').encode('ascii', 'ignore').decode().casefold()
+    text = text.replace('&', ' and ')
+    return ' '.join(re.sub(r'[^a-z0-9]+', ' ', text).split())
+
+
+@dataclass(frozen=True)
+class Hint:
+    """What the guide or the recording says about a title"""
+    genre: str = ''
+    episodic: bool = False  # it has a season or an episode number
+    minutes: int = 0
+
+    @property
+    def skipped(self) -> bool:
+        return self.genre.casefold() in SKIP_GENRES
+
+    @property
+    def media(self) -> str | None:
+        """'tv' or 'movie' when the details point one way, else None"""
+        if self.episodic:
+            return 'tv'
+        if self.minutes >= MOVIE_MINUTES:
+            return 'movie'
+        return None
+
+    def merge(self, other: Hint) -> Hint:
+        return Hint(self.genre or other.genre, self.episodic or other.episodic, max(self.minutes, other.minutes))
+
+
+def parse_reference(text: str) -> tuple[str, int] | None:
+    """('tv' or 'movie', id) from a TMDB link (https://www.themoviedb.org/tv/1234-name) or 'tv/1234'"""
+    match = REFERENCE.search(text or '')
+    return (match.group(1).lower(), int(match.group(2))) if match else None
+
+
+def _year(item: dict) -> str:
+    return (item.get('first_air_date') or item.get('release_date') or '')[:4]
+
+
+def _titles(item: dict) -> set[str]:
+    return {normalise(item.get(field) or '') for field in ('name', 'title', 'original_name', 'original_title')}
+
+
+def choose(title: str, results: list[dict], hint: Hint) -> dict | None:
+    """The search result that is this title: exact matches only, the hinted kind first, then the most popular"""
+    wanted = normalise(title)
+    matches = [r for r in results if r.get('media_type') in ('tv', 'movie') and wanted in _titles(r)]
+    if not matches:
+        return None
+    kind = hint.media
+    return max(matches, key=lambda r: (r.get('media_type') == kind, bool(r.get('poster_path')),
+                                       r.get('popularity') or 0))
+
+
+class Artwork:
+    """Looks titles up on TMDB and keeps the matches and images in a folder"""
+
+    def __init__(self, api_key: str, folder: Path, clock=time.time, api_url: str = TMDB_API,
+                 images_url: str = TMDB_IMAGES):
+        self._key = api_key
+        self._api = api_url
+        self._images = images_url
+        self._folder = folder
+        self._index_path = folder / 'index.json'
+        self._clock = clock
+        self._http: aiohttp.ClientSession | None = None
+        self._entries: dict[str, dict] = {}
+        self._failed: dict[str, float] = {}  # title key: when TMDB last failed to answer about it
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._calls = asyncio.Semaphore(LOOKUPS_AT_ONCE)
+        self._load()
+
+    def open(self) -> None:
+        """Start the HTTP session (inside the event loop)"""
+        self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
+
+    async def close(self) -> None:
+        if self._http is not None:
+            await self._http.close()
+
+    # ---- the saved matches ----
+    def _load(self) -> None:
+        try:
+            data = json.loads(self._index_path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as error:
+            logger.warning('Ignoring the artwork index %s: %s', self._index_path, error)
+            return
+        if isinstance(data, dict):
+            self._entries = {k: v for k, v in data.items() if isinstance(v, dict)}
+
+    def _save(self) -> None:
+        self._folder.mkdir(parents=True, exist_ok=True)
+        temporary = self._index_path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(self._entries, indent=1, sort_keys=True), encoding='utf-8')
+        os.replace(temporary, self._index_path)
+
+    def entries(self) -> list[dict]:
+        """Every title looked up or corrected, by title"""
+        return sorted(({'key': key, **entry} for key, entry in self._entries.items()),
+                      key=lambda e: normalise(e.get('title', '')))
+
+    def entry(self, title: str) -> dict | None:
+        return self._entries.get(normalise(title))
+
+    # ---- images ----
+    async def image(self, title: str, kind: str, hint: Hint | None = None) -> Path | None:
+        """The saved image file of a title ('poster' or 'landscape'), looking it up first if needed"""
+        key = normalise(title)
+        hint = hint or Hint()
+        if not key or kind not in KINDS:
+            return None
+        if hint.skipped and (self._entries.get(key) or {}).get('source') != 'user':
+            return None
+        entry = await self._match(key, title, hint)
+        path = (entry or {}).get(KINDS[kind][0])
+        if not path:
+            return None
+        file = self._folder / f"{entry['tmdb'].replace('/', '-')}-{kind}{Path(path).suffix or '.jpg'}"
+        if not file.exists():
+            try:
+                await self._download(self._images + KINDS[kind][1] + path, file)
+            except ArtworkError as error:
+                logger.info('Could not fetch the %s of %s: %s', kind, title, error)
+                return None
+        return file
+
+    async def _match(self, key: str, title: str, hint: Hint) -> dict | None:
+        entry = self._entries.get(key)
+        if entry is not None and (entry.get('tmdb') or entry.get('source') == 'user'
+                                  or self._clock() - entry.get('checked', 0) < NOT_FOUND_RETRY_SECONDS):
+            return entry
+        if self._clock() - self._failed.get(key, -ERROR_RETRY_SECONDS) < ERROR_RETRY_SECONDS:
+            return entry
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            if self._entries.get(key) is not entry:  # another request looked it up meanwhile
+                return self._entries.get(key)
+            try:
+                found = choose(title, await self._search(title), hint)
+            except ArtworkError as error:
+                logger.info('Could not look up %s on TMDB: %s', title, error)
+                self._failed[key] = self._clock()
+                return entry
+            self._entries[key] = self._entry(title, found, 'search')
+            self._save()
+            logger.info('Artwork for %s: %s', title,
+                        f"{self._entries[key]['tmdb']} ({self._entries[key]['name']})" if found else 'none on TMDB')
+            return self._entries[key]
+
+    def _entry(self, title: str, item: dict | None, source: str, media: str | None = None) -> dict:
+        entry = {'title': title, 'source': source, 'checked': int(self._clock()), 'tmdb': None}
+        if item:
+            media = media or item.get('media_type')
+            entry.update(tmdb=f"{media}/{item['id']}", name=item.get('name') or item.get('title') or '',
+                         year=_year(item), poster_path=item.get('poster_path'), backdrop_path=item.get('backdrop_path'))
+        return entry
+
+    # ---- corrections ----
+    async def set_match(self, title: str, reference: str) -> dict:
+        """Use this TMDB show or movie for a title from now on"""
+        parsed = parse_reference(reference)
+        if not normalise(title) or parsed is None:
+            raise ArtworkError('Give a TMDB link such as https://www.themoviedb.org/tv/1234 or tv/1234')
+        media, number = parsed
+        item = await self._get(f'/{media}/{number}', {})
+        self._entries[normalise(title)] = self._entry(title, item, 'user', media)
+        self._save()
+        logger.info('Artwork for %s set by the user to %s/%d', title, media, number)
+        return self._entries[normalise(title)]
+
+    def set_none(self, title: str) -> None:
+        """Show no picture for a title from now on"""
+        if normalise(title):
+            self._entries[normalise(title)] = self._entry(title, None, 'user')
+            self._save()
+
+    def forget(self, title: str) -> None:
+        """Drop what is known about a title, so the next request searches again"""
+        self._failed.pop(normalise(title), None)
+        if self._entries.pop(normalise(title), None) is not None:
+            self._save()
+
+    # ---- TMDB ----
+    async def _search(self, title: str) -> list[dict]:
+        answer = await self._get('/search/multi', {'query': title, 'include_adult': 'false'})
+        return answer.get('results') or []
+
+    async def _get(self, path: str, params: dict) -> dict:
+        headers = {'Accept': 'application/json'}
+        if self._key.startswith('eyJ'):  # an API read access token
+            headers['Authorization'] = f'Bearer {self._key}'
+        else:  # an API key
+            params = {**params, 'api_key': self._key}
+        async with self._calls:
+            try:
+                async with self._session().get(self._api + path, params=params, headers=headers) as response:
+                    if response.status != 200:
+                        raise ArtworkError(f'TMDB answered HTTP {response.status}')
+                    return await response.json()
+            except (TimeoutError, aiohttp.ClientError, ValueError) as error:
+                raise ArtworkError(f'TMDB did not answer ({type(error).__name__})') from None
+
+    async def _download(self, url: str, file: Path) -> None:
+        async with self._calls:
+            try:
+                async with self._session().get(url) as response:
+                    if response.status != 200:
+                        raise ArtworkError(f'HTTP {response.status}')
+                    data = await response.read()
+            except (TimeoutError, aiohttp.ClientError) as error:
+                raise ArtworkError(type(error).__name__) from None
+        self._folder.mkdir(parents=True, exist_ok=True)
+        temporary = file.with_suffix('.part')
+        temporary.write_bytes(data)
+        os.replace(temporary, file)
+
+    def _session(self) -> aiohttp.ClientSession:
+        if self._http is None:
+            raise ArtworkError('Artwork is not open')
+        return self._http
+
+
+def tmdb_link(entry: dict) -> str | None:
+    return f"{TMDB_SITE}/{entry['tmdb']}" if entry.get('tmdb') else None
+
+
+def guide_hints(guide, recordings) -> dict[str, Hint]:
+    """What the guide's programmes and the box's recordings say about each title"""
+    hints: dict[str, Hint] = {}
+
+    def add(title, genre, season, episode, start, end) -> None:
+        key = normalise(title or '')
+        if not key:
+            return
+        minutes = max(0, ((end or 0) - (start or 0)) // 60000)
+        hint = Hint(genre or '', bool(_positive(season) or _positive(episode)), minutes)
+        hints[key] = hints[key].merge(hint) if key in hints else hint
+
+    if guide is not None:
+        for programme in guide.all():
+            add(programme.title, programme.genre, programme.series_no, programme.episode_no, programme.start,
+                programme.end)
+    for recording in recordings:
+        add(recording.name, '', recording.season, recording.episode, recording.program_start, recording.program_end)
+    return hints
+
+
+def _positive(value) -> bool:
+    try:
+        return int(value) > 0
+    except (TypeError, ValueError):
+        return False

@@ -20,11 +20,13 @@ which is git-ignored; read it too if it exists.
   - `nextpvr.py`: the NextPVR backend (v5 JSON API): sessions, channels, listings, the box's recordings,
     scheduling, series, deletes; `ids.py` numbers Fetch's large ids for its clients.
   - `playback.py`: reading the box's files exactly (null packets, packet-aligned ranges) and the recording proxy.
+  - `artwork.py`: show and movie pictures from TMDB, matched by title, kept in `data/artwork/`, user corrections.
   - `guide.py` (guide index + XMLTV), `lineup.py` (channels.json / automatic), `web.py` (HTTP), `config.py`.
 - `tests/`: offline unittest suite (fakes of pyfetchtv and of the box's DLNA server).
 - `tools/sonar_scan.sh`, `tools/sonar_issues.py`: SonarQube scan and report. `tools/probe.py`: the original
   feasibility probe (reference only, excluded from Sonar).
-- `data/` (git-ignored): `channels.json`, `state.json`, `nextpvr-ids.json`, `nextpvr-sessions.json`.
+- `data/` (git-ignored): `channels.json`, `state.json`, `nextpvr-ids.json`, `nextpvr-sessions.json`, `artwork/`
+  (TMDB matches in `index.json`, and the pictures).
 
 ## Commands
 

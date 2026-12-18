@@ -76,6 +76,17 @@ the PIN. Don't add the HDHomeRun tuner or the XMLTV guide to the same Jellyfin. 
 every episode of the programme on its channel (Fetch's series recording), so Jellyfin's "this time only" and "any
 channel" choices are refused. Kodi's pvr.nextpvr add-on is not supported yet (it uses the XML form of the API).
 
+### Show and movie pictures (TMDB)
+
+Fetch's guide has no programme pictures, so they can come from [TMDB](https://www.themoviedb.org/): create a free
+account, request an API key (Settings → API) and set `TMDB_API_KEY` in `.env` (the API key or the API read access
+token). A title is looked up the first time a client asks for its picture; matches and pictures are kept in
+`data/artwork/`. News and sport get no picture. In tuner mode the XMLTV guide gives each programme a picture; in
+NextPVR mode recordings get one, and guide programmes too if the plugin's episode image setting is on. Wrong matches
+can be corrected on the server's Artwork page (`/artwork`, linked from the status page): paste the address of the
+right show or movie on themoviedb.org, or choose no picture. Jellyfin keeps its own copy of a picture, so refresh the
+item's images there after a correction. Titles are sent to TMDB; nothing else is.
+
 ### Plex
 
 Settings → Live TV & DVR → **Set up Plex DVR**. Plex should find the tuner; if not, choose to enter its address
@@ -113,6 +124,7 @@ and in `.env`: `TRUSTED_PROXIES=172.16.0.0/12` (Docker's networks, where the pro
 | `HDHOMERUN` | `true` | the HDHomeRun tuner and XMLTV guide (tuner mode) |
 | `NEXTPVR` | `false` | the NextPVR backend (NextPVR mode) |
 | `NEXTPVR_PIN` | `0000` | the PIN NextPVR clients log in with; set your own, they can delete recordings |
+| `TMDB_API_KEY` | | TMDB API key or read access token: show and movie pictures (see above) |
 | `DISCOVERY` | `true` | answer HDHomeRun discovery on UDP port 65001 (tuner mode) |
 | `TRUSTED_PROXIES` | | reverse proxies whose `X-Forwarded-Proto`/`-Host` are used, e.g. `172.16.0.0/12` |
 | `TUNER_COUNT` | `2` | channels that can be watched at once |
@@ -177,6 +189,8 @@ ignored. The status page lists the ids in use; `data/scan-report.txt` lists the 
 | `/guide.xml` (also `/xmltv.xml`) | XMLTV guide, channel ids are the channel numbers |
 | `/service?method=…` | NextPVR API (v5, JSON): sessions, channels, listings, recordings, series, settings |
 | `/live?channeloid=<id>`, `/live?recording=<id>` | NextPVR live stream, and recordings played from the box (byte ranges work) |
+| `/play/<number>.m3u`, `/playlist.m3u` | a channel, or all of them, as a playlist for VLC and other players |
+| `/artwork/poster?title=…`, `/artwork/landscape?title=…`, `/artwork` | show and movie pictures from TMDB, and the page to correct matches (with `TMDB_API_KEY`) |
 | `/`, `/status.json`, `/health` | status |
 
 ## Development
@@ -205,6 +219,8 @@ python tools/sonar_issues.py fetchtv-pvr   # quality gate, issues and hotspots
   Not affiliated with NextPVR.
 - ISO/IEC 13818-1 (MPEG-2 transport streams): PAT and PMT sections, PCR and continuity counters, and the
   CRC-32/MPEG-2 used in `fetchtv_pvr/ts.py`.
+- Show and movie pictures and their matches come from [TMDB](https://www.themoviedb.org/). This product uses the
+  TMDB API but is not endorsed or certified by TMDB.
 - [pyfetchtv](https://github.com/jinxo13/pyfetchtv) for the Fetch TV cloud API and box control, and
   [aiohttp](https://github.com/aio-libs/aiohttp) for the web server.
 

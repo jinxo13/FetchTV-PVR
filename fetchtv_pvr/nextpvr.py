@@ -379,8 +379,12 @@ def channel_icon(api: NextPvr, _request, query) -> web.Response:
     raise web.HTTPFound(channel.logo_url)
 
 
-def channel_show_artwork(_api, _request, _query) -> web.Response:
-    raise web.HTTPNotFound()  # Fetch's guide has no programme artwork
+async def channel_show_artwork(_api, request: web.Request, query) -> web.StreamResponse:
+    """A show's picture by its name (the plugin asks for recordings, and for the guide if set to): from TMDB"""
+    from fetchtv_pvr.web import send_artwork  # web imports this module to add its routes
+
+    kind = 'landscape' if query.get('prefer') == 'landscape' else 'poster'
+    return await send_artwork(request, query.get('name', ''), kind)
 
 
 def channel_listings(api: NextPvr, _request, query) -> web.Response:
