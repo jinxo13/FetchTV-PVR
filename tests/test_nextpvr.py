@@ -309,7 +309,7 @@ class ApiTests(AioHTTPTestCase):
 
         async def names(**params):
             return sorted(r['name'] for r in (await self.call('recording.list', **params))['recordings'])
-        self.assertEqual(await names(filter='ready'), ['Ready', 'Recording'])
+        self.assertEqual(await names(filter='ready'), ['Ready'])  # not until it has finished
         self.assertEqual(await names(filter='pending'), ['Pending'])
         self.assertEqual(await names(filter='recording'), ['Recording'])
         self.assertEqual(await names(filter='failed'), ['Empty'])

@@ -404,9 +404,7 @@ def recording_list(api: NextPvr, _request, query) -> web.Response:
     if 'recording_id' in query:
         found = api.find_recording(query['recording_id'])
         recordings = [found] if found is not None else []
-    elif wanted == 'ready':  # finished, and those still being recorded (clients play them as they grow)
-        recordings = [r for r in recordings if api.status(r) in ('ready', 'recording')]
-    elif wanted != 'all':
+    elif wanted != 'all':  # 'ready' is finished ones only: the box gives no size until a recording ends
         recordings = [r for r in recordings if api.status(r) == wanted]
     recordings.sort(key=lambda r: r.program_start or r.record_start or 0)
     return ok(recordings=[api.recording_json(r) for r in recordings])

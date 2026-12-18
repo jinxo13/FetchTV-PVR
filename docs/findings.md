@@ -255,6 +255,9 @@ Jellyfin 12.4 with its NextPVR plugin (version 15):
   data (size 0). The first three are hidden; the empty one is reported as failed (Jellyfin hides those).
   Series tags and recordings name a Fetch channel id that is often not the lineup's id for that channel; they
   are matched to the lineup through the guide channel (epg id).
+- **Recordings in progress.** The box gives a recording no size until it ends (0 while it records), and
+  Jellyfin listed such a recording under Recorded but could not play it. `filter=ready` therefore lists
+  finished recordings only; one being recorded shows as recording in the guide and appears once it ends.
 - **Scheduling.** `recording.save` books the programme on the box (`RECORD_PROGRAM_SUCCESS` in about 1 s); the
   box fills in the padded start and end only when the recording starts. `recording.delete` of a scheduled
   recording cancels it; of a running one stops it (`RECORD_PROGRAM_STOP` in about 1.5 s) then deletes it; of a
