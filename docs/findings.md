@@ -300,6 +300,14 @@ pressing play to a picture before the changes below):
   probe, a second client, a quick return to the channel) gets them at once. Default ffprobe as the first
   viewer: 10.6 s → 8.4 s; joining a running channel: 8.0 s → 0.1 s; 0 continuity errors.
 - **Not changeable here:** Jellyfin's 3 s wait, the booking, the box's 404 period and the 3 s probe window.
+- **Measured after the changes (19 Dec 2026).** Four channels started cold the way Jellyfin does (open, probe
+  after 3 s with its command): booking 1.4–2.8 s, first data 6.5–7.8 s, probe done 9.5–10.9 s, so first data
+  plus Jellyfin's 3 s window. A probe of a channel already running took 0.0–0.1 s. Jellyfin's own log
+  for Jellyfin Media Player (which plays the stream directly, no transcode) agrees: "Live tv media info probe
+  took" 9.5–16 s cold, 3.0 s joining a running channel, ~0 s when it reused a cached probe; the picture
+  followed within about a second. A NextPVR API call takes milliseconds and scheduling about 1.4 s (the box's
+  booking), so the protocol is not what is slow. A Jellyfin plugin that declared the streams and skipped the
+  probe would save at most the 3 s window; the box's 6.5–8 s before first data is the same for any client.
 - **Sessions after a restart.** The plugin keeps its session id (it stores one in its settings) and does not
   always log in again when the server restarts; with sessions only in memory, live TV then got 401 until it
   did (seen once only after restarting Jellyfin). Logged-in sessions are now kept in
