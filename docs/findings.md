@@ -256,8 +256,14 @@ Jellyfin 12.4 with its NextPVR plugin (version 15):
   Series tags and recordings name a Fetch channel id that is often not the lineup's id for that channel; they
   are matched to the lineup through the guide channel (epg id).
 - **Recordings in progress.** The box gives a recording no size until it ends (0 while it records), and
-  Jellyfin listed such a recording under Recorded but could not play it. `filter=ready` therefore lists
-  finished recordings only; one being recorded shows as recording in the guide and appears once it ends.
+  Jellyfin listed such a recording under Recorded but could not play it. Tested: the proxy answers its ranges
+  with the in-progress size (about 4 TB), so ffprobe, after reading the start, seeks to near that end to measure
+  the duration. For a range past the data it has, the box answers 206 and then sends only null packets, a few
+  KB a minute, and never ends the answer; the proxy drops null packets, so ffprobe waits for ever (once the
+  recording has ended, the same request gets 416). With seeking off (`-seekable 0`) the same probe finishes in
+  0.1 s. `filter=ready` therefore lists finished recordings only; one being recorded shows as recording in the
+  guide and appears once it ends. Playing one while it records would need the proxy to stop offering ranges
+  for it (no `Accept-Ranges`/`Content-Range`), so players treat it as a stream that cannot seek.
 - **Scheduling.** `recording.save` books the programme on the box (`RECORD_PROGRAM_SUCCESS` in about 1 s); the
   box fills in the padded start and end only when the recording starts. `recording.delete` of a scheduled
   recording cancels it; of a running one stops it (`RECORD_PROGRAM_STOP` in about 1.5 s) then deletes it; of a
