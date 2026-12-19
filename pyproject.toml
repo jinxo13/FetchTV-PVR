@@ -12,7 +12,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{name = "Hamish McNeish"}]
 dependencies = [
-    "pyfetchtv @ git+https://github.com/jinxo13/pyfetchtv.git@v0.7.0",
+    "pyfetchtv @ git+https://github.com/jinxo13/pyfetchtv.git@v0.7.1",
     "aiohttp>=3.10,<4",
     "tzdata>=2024.1",
     "rapidfuzz==3.14.7",
