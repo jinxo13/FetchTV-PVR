@@ -101,6 +101,20 @@ Live TV = record the programme on now and stream the growing file:
   more often, accepted and then never recorded (its file stays 404, with no failure event). Live TV therefore
   stops channels nobody is watching before it books another, waits for a channel's release before booking it
   again, and gives up on a recording that is not playable after 15 s.
+- 19 Dec 2026, box awake and showing live TV, recording nothing itself, no other service holding a recording:
+  test bookings of the programme on now on one channel of each of the 7 multiplexes. Every booking was accepted
+  and listed within 2 s, but only **two** multiplexes recorded (playable in 4 s); the other five stayed 404 for
+  30–45 s with no failure event. That included the multiplex the TV itself was showing. The two that worked
+  were the multiplexes of the last live recordings made some minutes earlier, which suggests the box keeps
+  tuners on multiplexes after their recordings are cancelled and deleted, and records only on those until
+  something releases them. Restarting the box (power off and on) cleared it: afterwards every multiplex
+  recorded, playable in 3–7 s (once 16 s). Front-ends should treat "listed but still 404 after ~15 s" as a
+  failed booking and say so (stop and delete it) rather than wait.
+- After a power cycle the box's DLNA server is back within a minute or two, but it answers nothing on the
+  control websocket (no PONG, no replies to bookings, which are simply lost) for about 10 minutes; it sends one
+  NOW_PLAYING as it boots. pyfetchtv recovers by itself: it keeps pinging, and the first PONG from an unknown box
+  makes it send ARE_YOU_ALIVE. For the first couple of minutes after that, bookings were unreliable (one never
+  listed, one listed but never recorded); after that all worked.
 - Channels on the same multiplex have identical PAT programme lists, which can be used for tuner planning.
 
 ## Control API (pyfetchtv) timings
