@@ -157,7 +157,8 @@ and in `.env`: `TRUSTED_PROXIES=172.16.0.0/12` (Docker's networks, where the pro
 | `TERMINAL_ID` | | which box, if the account has several |
 | `TZ` | `Australia/Sydney` | time zone of the guide's times (e.g. `Australia/Perth`) |
 | `DATA_DIR` | `data` (`/data` in Docker) | `channels.json`, state, the NextPVR id numbers, TMDB matches and the log |
-| `LOG_LEVEL` | `INFO` | |
+| `LOG_LEVEL` | `INFO` | `INFO` logs bookings, cancels, deletes, the box's recording messages and running recordings, time to first picture, and NextPVR calls that change something (`DEBUG` adds the rest) |
+| `PYFETCHTV_LOG_LEVEL` | `WARNING` | `INFO` also logs every message to and from the box (for tests) |
 
 ## Channels
 

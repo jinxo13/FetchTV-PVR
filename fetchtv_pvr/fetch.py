@@ -81,6 +81,7 @@ class FetchService:
         self._guide: Guide | None = None
         self._kept: set[int] = set()  # recordings the user asked for: release() never removes them
         self.deleted: set[int] = set()  # recordings deleted from here, until the box drops them
+        self._active: list[int] | None = None  # the box's running recordings, as last logged
         self._confirmed_deleted: set[int] = set()  # recordings the box said it deleted (pyfetchtv does not mark them)
         self.changed_at = int(time.time())  # when the recordings or series last changed (seconds)
 
@@ -160,16 +161,28 @@ class FetchService:
         if message.group in CHANGES or message.command in STOPPED:
             self.changed_at = int(time.time())
         if message.command == MessageTypeIn.RECORDINGS_DELETE and isinstance(message.message, list):
-            self._confirmed_deleted.update(int(item['id']) for item in message.message
-                                           if isinstance(item, dict) and item.get('id') is not None)
-        if message.command in STOPPED and isinstance(message.message, dict):
-            recording_id = message.message.get('id')
-            if recording_id is not None:
-                logger.info('Box reports recording %s %s', recording_id, message.command.name)
-                self.stopped_event(recording_id).set()
+            ids = [int(item['id']) for item in message.message if isinstance(item, dict) and item.get('id') is not None]
+            logger.info('Box confirms deleting recordings %s', ids)
+            self._confirmed_deleted.update(ids)
+        if message.group == MessageType.RECORDING and isinstance(message.message, dict):
+            details = message.message
+            logger.info('Box reports %s for recording %s (programme %s)', message.command.name, details.get('id'),
+                        details.get('program_id'))
+            if message.command in STOPPED and details.get('id') is not None:
+                self.stopped_event(details['id']).set()
+        self._log_active()
         for waiter in self._waiters:  # set_result only schedules callbacks: the list does not change here
             if not waiter.future.done() and waiter.predicate(message):
                 waiter.future.set_result(message)
+
+    def _log_active(self) -> None:
+        """Log the box's list of running recordings whenever it changes (each takes a tuner's multiplex)"""
+        if self._box is None:
+            return
+        active = sorted(int(i) for i in self._box.recordings.active)
+        if active != self._active:
+            self._active = active
+            logger.info('Box is recording %s', active or 'nothing')
 
     def _waiter(self, predicate: Callable[[SubscriberMessage], bool]) -> _Waiter:
         waiter = _Waiter(predicate, asyncio.get_running_loop().create_future())
@@ -243,12 +256,15 @@ class FetchService:
                         and str(message.message.get('program_id')) == program_id)
 
             waiter = self._waiter(answered)
+            asked = time.monotonic()
+            logger.info('Asking the box to record %s on %s (programme %s)', programme.title, channel.name, program_id)
             params = RecordProgramParameters(channel.channel_id, programme.epg_program_id, programme.program_id,
                                              lead_minutes, lag_minutes)
             await asyncio.to_thread(self.box.record_program, params)
             reply = await self._wait(waiter, BOOK_TIMEOUT)
             if reply is not None and reply.command == MessageTypeIn.RECORD_PROGRAM_FAILURE:
-                raise BookingFailed(f'The box refused to record {programme.title} on {channel.name}')
+                raise BookingFailed(f'The box refused to record {programme.title} on {channel.name} '
+                                    f'({time.monotonic() - asked:.1f} s)')
             if reply is not None:
                 recording_id = int(reply.message['id'])
             else:
@@ -257,8 +273,10 @@ class FetchService:
                 recording_id = next((r.id for r in self.box.recordings.future.values()
                                      if str(r.program_id) == program_id), None)
                 if recording_id is None:
-                    raise BookingUnconfirmed(f'The box did not confirm recording {programme.title}')
-            logger.info('Recording %s on %s (recording %s)', programme.title, channel.name, recording_id)
+                    raise BookingUnconfirmed(f'The box did not confirm recording {programme.title} '
+                                             f'({time.monotonic() - asked:.1f} s)')
+            logger.info('Recording %s on %s (recording %s, %.1f s)', programme.title, channel.name, recording_id,
+                        time.monotonic() - asked)
             return Booking(recording_id, program_id, self._recording_url(recording_id), owned=True)
 
     async def release(self, bookings: list[Booking]) -> list[Booking]:
@@ -267,13 +285,16 @@ class FetchService:
         owned = [b for b in bookings if b.owned and b.recording_id not in self._kept and not self.gone(b.recording_id)]
         for booking in owned:
             if not self.stopped_event(booking.recording_id).is_set():
+                logger.info('Cancelling recording %s (programme %s)', booking.recording_id, booking.program_id)
                 await asyncio.to_thread(self.box.cancel_recording, booking.program_id)
         for booking in owned:
             try:
-                await asyncio.wait_for(self.stopped_event(booking.recording_id).wait(), 5)
+                await asyncio.wait_for(self.stopped_event(booking.recording_id).wait(), STOP_TIMEOUT)
             except TimeoutError:
-                logger.debug('No stop event for recording %s', booking.recording_id)
+                logger.info('The box did not report recording %s stopping within %.0f s', booking.recording_id,
+                            STOP_TIMEOUT)
         if owned:
+            logger.info('Deleting recordings %s', [b.recording_id for b in owned])
             await asyncio.to_thread(self.box.delete_recordings, [b.recording_id for b in owned])
         left = await self._wait_until_gone(owned)
         done = [b.recording_id for b in owned if b not in left]

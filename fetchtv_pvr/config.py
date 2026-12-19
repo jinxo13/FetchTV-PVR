@@ -9,6 +9,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from collections.abc import Mapping
 
+LOG_LEVELS = ('DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL')
+
 
 class ConfigError(ValueError):
     pass
@@ -31,6 +33,13 @@ def _networks(env: Mapping[str, str], name: str) -> tuple:
                      for item in env.get(name, '').split(',') if item.strip())
     except ValueError as error:
         raise ConfigError(f'{name} must be addresses or networks such as 172.16.0.0/12: {error}') from None
+
+
+def _level(env: Mapping[str, str], name: str, default: str) -> str:
+    level = (env.get(name, '').strip() or default).upper()
+    if level not in LOG_LEVELS:
+        raise ConfigError(f'{name} must be one of {", ".join(LOG_LEVELS)}')
+    return level
 
 
 def _int(env: Mapping[str, str], name: str, default: int, minimum: int = 0) -> int:
@@ -72,6 +81,7 @@ class Settings:
     terminal_id: str | None = None  # which box, if the account has several
     timezone: str = 'Australia/Sydney'
     log_level: str = 'INFO'
+    pyfetchtv_log_level: str = 'WARNING'  # INFO logs every message to and from the box
     discovery: bool = True  # answer HDHomeRun discovery on UDP port 65001
     hdhomerun: bool = True  # the HDHomeRun tuner and XMLTV guide (media servers record with their own DVR)
     nextpvr: bool = False  # the NextPVR backend (recordings stay on the box; clients may delete any of them)
@@ -119,7 +129,8 @@ class Settings:
             friendly_name=env.get('FRIENDLY_NAME', '').strip() or cls.friendly_name,
             terminal_id=env.get('TERMINAL_ID', '').strip() or None,
             timezone=env.get('TZ', '').strip() or cls.timezone,
-            log_level=(env.get('LOG_LEVEL', '').strip() or cls.log_level).upper(),
+            log_level=_level(env, 'LOG_LEVEL', cls.log_level),
+            pyfetchtv_log_level=_level(env, 'PYFETCHTV_LOG_LEVEL', cls.pyfetchtv_log_level),
             discovery=_bool(env, 'DISCOVERY', cls.discovery),
             trusted_proxies=_networks(env, 'TRUSTED_PROXIES'),
             hdhomerun=hdhomerun,

@@ -526,6 +526,9 @@ METHODS = {
     'recording.recurring.save': recurring_save,
     'recording.recurring.delete': recurring_delete,
 }
+# Calls the plugin makes all the time that change nothing: logged only at DEBUG
+QUIET_METHODS = frozenset({session_valid, setting_list, setting_get, channel_list, channel_icon, channel_show_artwork,
+                           channel_listings, recording_list, recording_last_updated, recurring_list})
 
 
 async def service(request: web.Request) -> web.Response:
@@ -537,7 +540,11 @@ async def service(request: web.Request) -> web.Response:
         logger.info('NextPVR method %r is not supported', name)
         return fail(f'Unknown method {name}', 1)
     if name not in OPEN_METHODS and not api.sessions.valid(query.get('sid')):
+        logger.info('NextPVR %s from %s refused: not logged in', name, request.remote)
         return fail('Invalid session', 8)
+    shown = {k: v for k, v in query.items() if k not in ('method', 'sid', 'md5')}
+    logger.log(logging.DEBUG if method in QUIET_METHODS else logging.INFO, 'NextPVR %s %s from %s', name, shown,
+               request.remote)
     try:
         answer = method(api, request, query)
         return await answer if inspect.isawaitable(answer) else answer

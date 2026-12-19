@@ -373,14 +373,21 @@ class LiveChannel:
     async def _stream(self, booking: Booking, output: _Output) -> None:
         """Send a recording from the start until it has stopped and been read to the end"""
         aligner = PacketAligner()
+        first = True
 
         def send(chunk: bytes) -> None:
+            nonlocal first
+            if first:
+                first = False
+                logger.info('Recording %s on %s playable after %.1f s', booking.recording_id, self.channel.name,
+                            time.monotonic() - asked)
             packets = aligner.feed(chunk)
             if packets:
                 self._publish(output.process(packets))
 
         offset = 0
-        playable_deadline = time.monotonic() + PLAYABLE_TIMEOUT
+        asked = time.monotonic()
+        playable_deadline = asked + PLAYABLE_TIMEOUT
         stopped = self._fetch.stopped_event(booking.recording_id)
         while True:
             try:

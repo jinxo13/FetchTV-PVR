@@ -26,6 +26,7 @@ services:
       FRIENDLY_NAME: ${FRIENDLY_NAME:-FetchTV PVR}
       TZ: ${TZ:-Australia/Sydney}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      PYFETCHTV_LOG_LEVEL: ${PYFETCHTV_LOG_LEVEL:-WARNING}
     volumes:
       - ./data:/data
     read_only: true

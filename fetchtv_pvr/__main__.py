@@ -103,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     logging.basicConfig(level=settings.log_level, format=LOG_FORMAT)
     _log_to_file(settings.log_file)
-    logging.getLogger('pyfetchtv').setLevel(max(logging.WARNING, logging.getLogger().level))
+    logging.getLogger('pyfetchtv').setLevel(settings.pyfetchtv_log_level)
     try:
         asyncio.run(serve(settings))
     except (FetchError, LineupError) as error:

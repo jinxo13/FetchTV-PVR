@@ -254,6 +254,20 @@ class ApiTests(AioHTTPTestCase):
             answer = await self.call('session.login', sid=self.sid, md5='0' * 32)
         self.assertEqual(answer['stat'], 'fail')
 
+    async def test_calls_are_logged(self):
+        with self.assertLogs('fetchtv_pvr.nextpvr', 'DEBUG') as logs:
+            await self.call('recording.lastupdated')
+            await self.call('recording.delete', recording_id=99999)
+            await self.call('channel.list', sid='nope')
+        self.assertIn("DEBUG:fetchtv_pvr.nextpvr:NextPVR recording.lastupdated {} from 127.0.0.1", logs.output)
+        self.assertIn("INFO:fetchtv_pvr.nextpvr:NextPVR recording.delete {'recording_id': '99999'} from 127.0.0.1",
+                      logs.output)
+        self.assertIn('INFO:fetchtv_pvr.nextpvr:NextPVR channel.list from 127.0.0.1 refused: not logged in',
+                      logs.output)
+        with self.assertLogs('fetchtv_pvr.nextpvr', 'DEBUG') as logs:
+            await self.login()
+        self.assertFalse(any('md5' in line or PIN in line for line in logs.output), 'no login digest or PIN')
+
     async def test_unknown_method(self):
         answer = await self.call('system.space')
         self.assertEqual((answer['stat'], answer['msg']), ('fail', 'Unknown method system.space'))

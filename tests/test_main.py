@@ -130,6 +130,20 @@ class MainTests(unittest.TestCase):
         with patch.dict('os.environ', env, clear=True), patch.object(entry, 'serve', finish):
             self.assertEqual(entry.main([]), 0)
 
+    def test_pyfetchtv_logs_at_its_own_level(self):
+        library = logging.getLogger('pyfetchtv')
+        self.addCleanup(library.setLevel, library.level)
+
+        async def finish(_settings):
+            return None
+
+        env = {'ACTIVATION_CODE': 'c', 'PIN': 'p'}
+        for extra, level in (({}, logging.WARNING), ({'PYFETCHTV_LOG_LEVEL': 'info'}, logging.INFO)):
+            with self.subTest(level=level), patch.dict('os.environ', {**env, **extra}, clear=True), \
+                    patch.object(entry, 'serve', finish):
+                entry.main([])
+                self.assertEqual(library.level, level)
+
 
 class LogFileTests(unittest.TestCase):
     def test_the_log_is_kept_in_the_data_folder(self):

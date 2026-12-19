@@ -107,8 +107,10 @@ class StreamTests(LiveTestCase):
     async def test_viewer_gets_the_rewritten_stream_from_a_pat(self):
         self.box.not_found[1] = 2
         self.box.files[1] = stream_of(packet(515, b'before'), pat_packet(MULTIPLEX_PAT), packet(515, b'video'))
-        channel, viewer = await self.manager.watch(lineup_channel())
-        received = await collect(viewer, 2 * PACKET_SIZE)
+        with self.assertLogs('fetchtv_pvr.live', 'INFO') as logs:
+            channel, viewer = await self.manager.watch(lineup_channel())
+            received = await collect(viewer, 2 * PACKET_SIZE)
+        self.assertTrue(any('Recording 1 on ABC TV HD playable after' in line for line in logs.output))
         self.assertEqual(Pat.parse(received[:PACKET_SIZE]).programs, [(709, 263)])
         self.assertEqual(received[PACKET_SIZE:], packet(515, b'video'))
         self.assertEqual(channel.programme.title, 'First')

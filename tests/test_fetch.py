@@ -35,7 +35,10 @@ class FetchServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.client.closed)
 
     async def test_book_records_the_programme(self):
-        booking = await self.service.book(lineup_channel(), programme())
+        with self.assertLogs('fetchtv_pvr.fetch', 'INFO') as logs:
+            booking = await self.service.book(lineup_channel(), programme())
+        self.assertIn('Asking the box to record News on ABC TV HD (programme 5)', logs.output[0])
+        self.assertTrue(any('(recording 1001, ' in line for line in logs.output))
         self.assertEqual(booking, Booking(1001, '5', 'http://box/web/1001.mpg', owned=True))
         params = self.box.booked[0]
         self.assertEqual((params.channel_id, params.program_id, params.epg_program_id), ('50000001', 5, 'e5'))
@@ -73,6 +76,31 @@ class FetchServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.service.late_recording('5'))
         self.box.add_recording(92, 5, future=True)
         self.assertEqual(await self.service.late_recording('5'), 92)
+
+    async def test_the_box_messages_and_its_running_recordings_are_logged(self):
+        with self.assertLogs('fetchtv_pvr.fetch', 'INFO') as logs:
+            self.box.recordings.active[:] = [8, 3]
+            self.client.publish(message(MessageTypeIn.RECORD_PROGRAM_START, id=3, program_id=4))
+            await asyncio.sleep(0.01)
+            self.client.publish(message(MessageTypeIn.RECORD_PROGRAM_START, id=8, program_id=6))
+            await asyncio.sleep(0.01)
+            self.box.recordings.active[:] = []
+            self.client.publish(SubscriberMessage(0, [{'id': 3}], MessageType.RECORDINGS,
+                                                  MessageTypeIn.RECORDINGS_DELETE, TERMINAL_ID))
+            await asyncio.sleep(0.01)
+        lines = [line.split(':', 2)[2] for line in logs.output]
+        self.assertEqual(lines, ['Box reports RECORD_PROGRAM_START for recording 3 (programme 4)',
+                                 'Box is recording [3, 8]',
+                                 'Box reports RECORD_PROGRAM_START for recording 8 (programme 6)',
+                                 'Box confirms deleting recordings [3]', 'Box is recording nothing'])
+
+    async def test_a_stop_the_box_does_not_report_is_logged(self):
+        self.box.add_recording(5, 5, future=False)
+        with patch.object(fetch, 'STOP_TIMEOUT', 0.05), self.assertLogs('fetchtv_pvr.fetch', 'INFO') as logs:
+            await self.service.release([Booking(5, 'other', 'u', owned=True)])  # cancels a programme it lacks
+        self.assertIn('Cancelling recording 5 (programme other)', logs.output[0])
+        self.assertIn('did not report recording 5 stopping', logs.output[1])
+        self.assertIn('Deleting recordings [5]', logs.output[2])
 
     async def test_gone(self):
         self.box.add_recording(10, 1, future=False)
