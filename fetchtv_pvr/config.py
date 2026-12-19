@@ -103,6 +103,10 @@ class Settings:
         return self.data_dir / 'state.json'
 
     @property
+    def device_id_file(self) -> Path:
+        return self.data_dir / 'device-id'
+
+    @property
     def log_file(self) -> Path:
         return self.data_dir / 'logs' / 'fetchtv-pvr.log'
 

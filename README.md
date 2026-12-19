@@ -54,7 +54,7 @@ each media server: adding both to one Jellyfin shows every channel twice. Plex o
 
 1. Put your Fetch activation code and PIN in `.env` (see `.env.example`).
 2. Choose your channels: run the channel scan (see [Channels](#channels)), or write `data/channels.json`.
-3. Start it with Docker Compose (the build installs [pyfetchtv](https://pypi.org/project/pyfetchtv/) 0.7.2 or newer
+3. Start it with Docker Compose (the build installs [pyfetchtv](https://pypi.org/project/pyfetchtv/) 0.7.3 or newer
    from PyPI; build with `--no-cache` to take a newer release):
 
    ```sh
@@ -156,7 +156,7 @@ and in `.env`: `TRUSTED_PROXIES=172.16.0.0/12` (Docker's networks, where the pro
 | `IDLE_SECONDS` | `20` | how long a channel keeps recording after its last viewer leaves |
 | `TERMINAL_ID` | | which box, if the account has several |
 | `TZ` | `Australia/Sydney` | time zone of the guide's times (e.g. `Australia/Perth`) |
-| `DATA_DIR` | `data` (`/data` in Docker) | `channels.json`, state, the NextPVR id numbers, TMDB matches and the log |
+| `DATA_DIR` | `data` (`/data` in Docker) | `channels.json`, state, the NextPVR id numbers, TMDB matches, the log, and `device-id` (this server's own id for Fetch, made at first start) |
 | `LOG_LEVEL` | `INFO` | `INFO` logs bookings, cancels, deletes, the box's recording messages and running recordings, time to first picture, and NextPVR calls that change something (`DEBUG` adds the rest) |
 | `PYFETCHTV_LOG_LEVEL` | `WARNING` | `INFO` also logs every message to and from the box (for tests) |
 

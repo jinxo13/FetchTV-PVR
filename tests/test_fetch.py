@@ -1,4 +1,5 @@
 import asyncio
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -7,7 +8,7 @@ from pyfetchtv.api.fetchtv_interface import SubscriberMessage
 
 from fetchtv_pvr import fetch
 from fetchtv_pvr.config import Settings
-from fetchtv_pvr.fetch import Booking, BookingFailed, BookingUnconfirmed, FetchError, FetchService
+from fetchtv_pvr.fetch import Booking, BookingFailed, BookingUnconfirmed, FetchError, FetchService, device_id
 from fetchtv_pvr.guide import Guide
 from tests.fakes import TERMINAL_ID, FakeClient, epg, lineup_channel, message, row
 
@@ -273,3 +274,27 @@ class StartTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DeviceIdTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.settings = Settings.from_env({'ACTIVATION_CODE': 'c', 'PIN': 'p', 'DATA_DIR': folder.name})
+
+    def test_made_once_and_kept(self):
+        with self.assertLogs('fetchtv_pvr.fetch', 'INFO'):
+            made = device_id(self.settings)
+        self.assertRegex(made, r'^[0-9a-f]{16}$')
+        self.assertEqual(self.settings.device_id_file.read_text(), made + '\n')
+        self.assertEqual(device_id(self.settings), made)
+        self.settings.device_id_file.write_text('  \n')
+        with self.assertLogs('fetchtv_pvr.fetch', 'INFO'):
+            self.assertNotEqual(device_id(self.settings), made, 'an empty file gets a new one')
+
+    async def test_the_client_logs_in_with_it(self):
+        client = FakeClient(login_ok=False)
+        with patch.object(fetch, 'FetchTV', return_value=client) as made, \
+                self.assertLogs('fetchtv_pvr.fetch', 'INFO'), self.assertRaises(FetchError):
+            await FetchService(self.settings).start()
+        self.assertEqual(made.call_args.kwargs, {'device_id': self.settings.device_id_file.read_text().strip()})

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from collections.abc import Callable
 
 from pyfetchtv.api.const.message_types import MessageType, MessageTypeIn
-from pyfetchtv.api.fetchtv import FetchTV
+from pyfetchtv.api.fetchtv import FetchTV, new_device_id
 from pyfetchtv.api.fetchtv_box import FetchTvBox
 from pyfetchtv.api.fetchtv_box_interface import RecordProgramParameters, RecordSeriesParameters
 from pyfetchtv.api.fetchtv_interface import SubscriberMessage
@@ -58,6 +58,23 @@ class Booking:
     owned: bool
 
 
+def device_id(settings: Settings) -> str:
+    """This server's device id for Fetch, made the first time and kept in the data folder. Its own id keeps Fetch
+    from taking it for another app on the same account (pyfetchtv's default is the same for all)."""
+    path = settings.device_id_file
+    try:
+        kept = path.read_text(encoding='utf-8').strip()
+    except FileNotFoundError:
+        kept = ''
+    if kept:
+        return kept
+    made = new_device_id()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(made + '\n', encoding='utf-8')
+    logger.info('Made a device id for Fetch, kept in %s', path)
+    return made
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -69,7 +86,7 @@ class _Waiter:
 
 
 class FetchService:
-    def __init__(self, settings: Settings, client_factory: Callable[[], FetchTV] = FetchTV):
+    def __init__(self, settings: Settings, client_factory: Callable[[], FetchTV] | None = None):
         self._settings = settings
         self._client_factory = client_factory
         self._client: FetchTV | None = None
@@ -88,7 +105,10 @@ class FetchService:
     # ---- connection ----
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
-        client = self._client_factory()
+        if self._client_factory is not None:
+            client = self._client_factory()
+        else:
+            client = FetchTV(device_id=device_id(self._settings))
         client.add_subscriber('fetchtv-pvr', self._on_message)
         self._client = client
         if not await asyncio.to_thread(client.login, self._settings.activation_code, self._settings.pin):

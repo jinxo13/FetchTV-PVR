@@ -267,7 +267,10 @@ All five were made on pyfetchtv's `pvr-support` branch (17 Dec 2026), with tests
 
 Still needed (19 Dec 2026): return whether a message was sent from the box's commands (`cancel_recording`,
 `delete_recordings`, `record_program`), so a lost one can be sent again at once; and mark the recordings in a
-`PENDING_DELETE_RECORDINGS_BY_ID_SUCCESS` as pending delete.
+`PENDING_DELETE_RECORDINGS_BY_ID_SUCCESS` as pending delete. Made on pyfetchtv's `device-id` branch (not
+released yet): `FetchTV(device_id=...)`. Every pyfetchtv client sent `X-FTV-DeviceID: xxxx` at login, so FetchTVWeb
+and FetchTV-PVR looked like one device to Fetch, which may be why their message connections dropped; the PVR now
+sends its own id. Whether that stops the drops is still to be seen.
 
 ## FetchTV-Helpers
 
