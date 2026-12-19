@@ -274,6 +274,15 @@ async def artwork_image(request: web.Request) -> web.StreamResponse:
     return await send_artwork(request, request.query.get('title', ''), request.match_info['kind'])
 
 
+async def artwork_details(request: web.Request) -> web.Response:
+    """What TMDB says about a title's show or movie, as JSON (Artwork.details), or 404"""
+    title = request.query.get('title', '')
+    details = await request.app[ARTWORK].details(title, _hints(request.app).get(normalise(title))) if title else None
+    if details is None:
+        raise web.HTTPNotFound()
+    return web.json_response(details, headers={'Cache-Control': 'max-age=3600'})
+
+
 async def artwork_page(request: web.Request) -> web.Response:
     return _artwork_page(request, request.query.get('q', ''))
 
@@ -512,6 +521,7 @@ def create_app(settings: Settings, fetch: FetchService, live: LiveManager, chann
             web.get(ARTWORK_PATH + '/search.json', artwork_search),
             web.get(ARTWORK_PATH + '/artwork.js', artwork_script),
             web.get('/artwork/{kind:poster|landscape}', artwork_image),
+            web.get('/artwork/details', artwork_details),
         ])
     if settings.hdhomerun:
         _add_hdhomerun(app)

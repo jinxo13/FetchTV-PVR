@@ -7,9 +7,9 @@ from types import SimpleNamespace
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
-from fetchtv_pvr.artwork import (ERROR_RETRY_SECONDS, NOT_FOUND_RETRY_SECONDS, Artwork, ArtworkError, Hint, choose,
-                                 guide_hints, likeness, loose, normalise, parse_reference, shorter_queries, tmdb_link,
-                                 without_prefix)
+from fetchtv_pvr.artwork import (DETAILS_MAX_AGE_SECONDS, ERROR_RETRY_SECONDS, NOT_FOUND_RETRY_SECONDS, Artwork,
+                                 ArtworkError, Hint, choose, guide_hints, likeness, loose, normalise, parse_reference,
+                                 shorter_queries, summarise, tmdb_link, without_prefix)
 from fetchtv_pvr.config import Settings
 from fetchtv_pvr.guide import Guide
 from fetchtv_pvr.web import create_app
@@ -68,6 +68,13 @@ class FakeTmdb:
         options = {'clock': clock} if clock else {}
         return Artwork(key, folder, api_url=str(self.server.make_url('/3')),
                        images_url=str(self.server.make_url('/img/')), **options)
+
+
+SHOW_DETAILS = {'id': 82728, 'name': 'Bluey', 'first_air_date': '2018-10-01', 'last_air_date': '2024-04-14',
+                'overview': 'A blue heeler puppy.', 'tagline': '', 'genres': [{'id': 16, 'name': 'Animation'},
+                                                                              {'id': 10762, 'name': 'Kids'}],
+                'vote_average': 8.64, 'vote_count': 900, 'episode_run_time': [7], 'number_of_seasons': 3,
+                'number_of_episodes': 154, 'networks': [{'name': 'ABC Kids'}], 'status': 'Returning Series'}
 
 
 class Clock:
@@ -174,6 +181,22 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(shorter_queries('Star Trek: Discovery'), ['Star Trek'])
         self.assertEqual(shorter_queries('Bluey'), [])
         self.assertEqual(shorter_queries(''), [])
+
+    def test_summarise_a_show_and_a_movie(self):
+        show = summarise('tv/82728', SHOW_DETAILS)
+        self.assertEqual(show, {
+            'tmdb': 'tv/82728', 'link': 'https://www.themoviedb.org/tv/82728', 'media': 'tv', 'name': 'Bluey',
+            'year': '2018', 'tagline': '', 'overview': 'A blue heeler puppy.', 'genres': ['Animation', 'Kids'],
+            'rating': 8.6, 'votes': 900, 'runtime': 7, 'seasons': 3, 'episodes': 154, 'networks': ['ABC Kids'],
+            'status': 'Returning Series', 'first_aired': '2018-10-01', 'last_aired': '2024-04-14'})
+        movie = summarise('movie/12113', {'title': 'Body of Lies', 'release_date': '2008-10-10', 'runtime': 128,
+                                          'vote_average': 6.7, 'vote_count': 0, 'genres': [{'name': 'Thriller'}, {}],
+                                          'number_of_seasons': 9, 'networks': [{'name': 'x'}]})
+        self.assertEqual((movie['name'], movie['year'], movie['runtime'], movie['genres']),
+                         ('Body of Lies', '2008', 128, ['Thriller']))
+        self.assertEqual((movie['rating'], movie['seasons'], movie['episodes'], movie['networks']),
+                         (None, None, None, []), 'no rating without votes; seasons and networks are for shows')
+        self.assertIsNone(summarise('tv/1', {})['runtime'])
 
     def test_tmdb_link(self):
         self.assertEqual(tmdb_link({'tmdb': 'tv/5'}), 'https://www.themoviedb.org/tv/5')
@@ -332,6 +355,54 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
             art = self.tmdb.artwork(self.path)
         self.assertEqual(art.entries(), [])
 
+    async def test_details_are_fetched_once_and_kept_for_a_while(self):
+        self.tmdb.results['Bluey'] = [result('tv', 82728, 'Bluey')]
+        self.tmdb.details['tv/82728'] = SHOW_DETAILS
+        details = await self.art.details('Bluey', Hint(episodic=True))
+        self.assertEqual((details['name'], details['seasons'], details['rating']), ('Bluey', 3, 8.6))
+        self.assertEqual(details['fetched'], int(self.clock.now))
+        calls = len(self.tmdb.auth)
+        self.assertEqual(await self.art.details('BLUEY'), details)
+        self.assertEqual(len(self.tmdb.auth), calls, 'kept, not asked again')
+        reloaded = self.tmdb.artwork(self.path, clock=self.clock)
+        reloaded.open()
+        self.addAsyncCleanup(reloaded.close)
+        self.assertEqual(await reloaded.details('Bluey'), details, 'kept on disk')
+        self.tmdb.details['tv/82728'] = {**SHOW_DETAILS, 'number_of_seasons': 4}
+        self.clock.now += DETAILS_MAX_AGE_SECONDS
+        self.assertEqual((await self.art.details('Bluey'))['seasons'], 4, 'fetched again once old')
+
+    async def test_details_fall_back_to_the_kept_copy_when_tmdb_fails(self):
+        self.tmdb.results['Bluey'] = [result('tv', 82728, 'Bluey')]
+        self.tmdb.details['tv/82728'] = SHOW_DETAILS
+        kept = await self.art.details('Bluey')
+        self.clock.now += DETAILS_MAX_AGE_SECONDS
+        self.tmdb.fail = True
+        self.assertEqual(await self.art.details('Bluey'), kept)
+        (self.path / 'tv-82728-details.json').unlink()
+        self.assertIsNone(await self.art.details('Bluey'), 'nothing kept and no answer')
+
+    async def test_details_follow_a_correction(self):
+        self.tmdb.results['Bluey'] = [result('tv', 82728, 'Bluey')]
+        self.tmdb.details['tv/82728'] = SHOW_DETAILS
+        self.tmdb.details['tv/1'] = {'id': 1, 'name': 'Other Bluey'}
+        await self.art.details('Bluey')
+        await self.art.set_match('Bluey', 'tv/1')
+        self.assertEqual((await self.art.details('Bluey'))['name'], 'Other Bluey')
+
+    async def test_no_details_without_a_match(self):
+        self.assertIsNone(await self.art.details('Nothing Like It'))
+        self.assertIsNone(await self.art.details('  '))
+        self.assertIsNone(await self.art.details('10 News', Hint(genre='News')))
+        self.assertEqual(self.tmdb.searches, ['Nothing Like It'])
+
+    async def test_unreadable_details_are_fetched_again(self):
+        self.tmdb.results['Bluey'] = [result('tv', 82728, 'Bluey')]
+        self.tmdb.details['tv/82728'] = SHOW_DETAILS
+        await self.art.details('Bluey')
+        (self.path / 'tv-82728-details.json').write_text('not json')
+        self.assertEqual((await self.art.details('Bluey'))['name'], 'Bluey')
+
     async def test_not_open(self):
         art = self.tmdb.artwork(Path(self.folder.name) / 'closed')
         with self.assertLogs('fetchtv_pvr.artwork', 'INFO'):
@@ -380,6 +451,17 @@ class ArtworkWebTests(AioHTTPTestCase):
         self.assertEqual((await self.client.get('/artwork/poster')).status, 404)
         self.assertEqual((await self.client.get('/artwork/banner', params={'title': 'x'})).status, 404)
         self.assertEqual(self.tmdb.searches, ['Body Of Lies'])
+
+    async def test_details(self):
+        self.tmdb.results['Body Of Lies'] = [result('movie', 12113, 'Body of Lies')]
+        self.tmdb.details['movie/12113'] = {'title': 'Body of Lies', 'release_date': '2008-10-10', 'runtime': 128}
+        response = await self.client.get('/artwork/details', params={'title': 'Body Of Lies'})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers['Cache-Control'], 'max-age=3600')
+        body = await response.json()
+        self.assertEqual((body['name'], body['media'], body['runtime']), ('Body of Lies', 'movie', 128))
+        self.assertEqual((await self.client.get('/artwork/details', params={'title': '10 News'})).status, 404)
+        self.assertEqual((await self.client.get('/artwork/details')).status, 404)
 
     async def test_a_recording_without_a_wide_picture_gets_its_poster(self):
         self.tmdb.results['Plain'] = [result('tv', 3, 'Plain', backdrop=None)]

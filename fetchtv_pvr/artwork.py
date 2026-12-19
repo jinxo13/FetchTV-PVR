@@ -58,6 +58,7 @@ LIKELY_MATCH = 85  # a fuzzy score (0-100) this high needs no searches for short
 SHORTER_WORDS = (3, 2)  # the shorter forms: the title's first words
 MEDIA_PREFERENCE = 3  # added to the score of a result of the kind the guide's details point to, for ordering
 PREFIX_REST_WORDS = 3  # what is left after a possessive prefix must be this long to be looked up on its own
+DETAILS_MAX_AGE_SECONDS = 7 * 86400  # a show's details (seasons, rating) are fetched again after this long
 REFERENCE = re.compile(r'(?:themoviedb\.org/)?(tv|movie)/(\d+)', re.IGNORECASE)
 
 
@@ -263,6 +264,49 @@ class Artwork:
                 return None
         return file
 
+    # ---- details ----
+    async def details(self, title: str, hint: Hint | None = None) -> dict | None:
+        """What TMDB says about a title's show or movie (see summarise), kept for DETAILS_MAX_AGE_SECONDS; the
+        last copy kept when TMDB does not answer, or None when the title has no match"""
+        key = normalise(title)
+        hint = hint or Hint()
+        if not key or (hint.skipped and (self._entries.get(key) or {}).get('source') != 'user'):
+            return None
+        entry = await self._match(key, title, hint)
+        reference = (entry or {}).get('tmdb')
+        if not reference:
+            return None
+        file = self._folder / f"{reference.replace('/', '-')}-details.json"
+        kept = self._read_details(file)
+        if kept and kept.get('tmdb') == reference and self._clock() - kept.get('fetched', 0) < DETAILS_MAX_AGE_SECONDS:
+            return kept
+        async with self._locks.setdefault('details:' + reference, asyncio.Lock()):
+            again = self._read_details(file)
+            if again is not kept and again and self._clock() - again.get('fetched', 0) < DETAILS_MAX_AGE_SECONDS:
+                return again  # another request fetched them meanwhile
+            try:
+                item = await self._get(f'/{reference}', {})
+            except ArtworkError as error:
+                logger.info('Could not fetch the details of %s: %s', title, error)
+                return kept if kept and kept.get('tmdb') == reference else None
+            details = {**summarise(reference, item), 'fetched': int(self._clock())}
+            self._folder.mkdir(parents=True, exist_ok=True)
+            temporary = file.with_suffix('.tmp')
+            temporary.write_text(json.dumps(details, indent=1, sort_keys=True), encoding='utf-8')
+            os.replace(temporary, file)
+            return details
+
+    @staticmethod
+    def _read_details(file: Path) -> dict | None:
+        try:
+            data = json.loads(file.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as error:
+            logger.warning('Ignoring %s: %s', file, error)
+            return None
+        return data if isinstance(data, dict) else None
+
     async def _match(self, key: str, title: str, hint: Hint) -> dict | None:
         entry = self._entries.get(key)
         if entry is not None and (entry.get('tmdb') or entry.get('source') == 'user'
@@ -404,6 +448,39 @@ class Artwork:
         if self._http is None:
             raise ArtworkError('Artwork is not open')
         return self._http
+
+
+def _names(item: dict, field: str) -> list[str]:
+    return [x['name'] for x in item.get(field) or [] if isinstance(x, dict) and x.get('name')]
+
+
+def _rating(item: dict) -> float | None:
+    """TMDB's user score out of 10, or None when nobody has voted"""
+    rating = item.get('vote_average')
+    return round(float(rating), 1) if item.get('vote_count') and isinstance(rating, (int, float)) else None
+
+
+def _show_parts(item: dict) -> dict:
+    """What only a show has: seasons, episodes and its networks"""
+    return {'seasons': item.get('number_of_seasons'), 'episodes': item.get('number_of_episodes'),
+            'networks': _names(item, 'networks')}
+
+
+def summarise(reference: str, item: dict) -> dict:
+    """The parts of TMDB's page for a show or movie ('tv/1234', 'movie/5678') that a guide shows"""
+    media = reference.split('/', 1)[0]
+    run_times = item.get('episode_run_time') or [None]
+    return {
+        'tmdb': reference, 'link': f'{TMDB_SITE}/{reference}', 'media': media,
+        'name': item.get('name') or item.get('title') or '', 'year': _year(item),
+        'tagline': item.get('tagline') or '', 'overview': item.get('overview') or '',
+        'genres': _names(item, 'genres'), 'rating': _rating(item), 'votes': item.get('vote_count') or 0,
+        'runtime': item.get('runtime') or run_times[0],
+        **(_show_parts(item) if media == 'tv' else {'seasons': None, 'episodes': None, 'networks': []}),
+        'status': item.get('status') or '',
+        'first_aired': item.get('first_air_date') or item.get('release_date') or '',
+        'last_aired': item.get('last_air_date') or '',
+    }
 
 
 def tmdb_link(entry: dict) -> str | None:
