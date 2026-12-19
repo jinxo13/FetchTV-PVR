@@ -1,7 +1,7 @@
 # FetchTV-PVR: feasibility findings and plan
 
-Notes from feasibility testing from 17 Dec 2026 against one Fetch Mighty (M616T), using `tools/probe.py`
-(pyfetchtv 0.6.0 for control, plain HTTP for the box's DLNA server). Results that identify the test box (its
+Notes from feasibility testing from 17 Dec 2026 against one Fetch Mighty (M616T), using a probe script
+(pyfetchtv 0.6.0 for control, plain HTTP for the box's DLNA server; the script is not in this repository). Results that identify the test box (its
 address, region and channel ids) are kept out of git, in `docs/local/`.
 
 ## Goal
