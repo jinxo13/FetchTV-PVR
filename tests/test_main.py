@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import socket
 import tempfile
 import unittest
@@ -105,6 +106,11 @@ def _unreachable(add_recording):
 
 
 class MainTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(entry, '_log_to_file')  # each test below would add a file handler
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_configuration_error(self):
         with patch.dict('os.environ', {}, clear=True), patch('sys.stderr'):
             self.assertEqual(entry.main([]), 2)
@@ -123,6 +129,49 @@ class MainTests(unittest.TestCase):
             self.assertEqual(entry.main([]), 1)
         with patch.dict('os.environ', env, clear=True), patch.object(entry, 'serve', finish):
             self.assertEqual(entry.main([]), 0)
+
+    def test_pyfetchtv_logs_at_its_own_level(self):
+        library = logging.getLogger('pyfetchtv')
+        self.addCleanup(library.setLevel, library.level)
+
+        async def finish(_settings):
+            return None
+
+        env = {'ACTIVATION_CODE': 'c', 'PIN': 'p'}
+        for extra, level in (({}, logging.WARNING), ({'PYFETCHTV_LOG_LEVEL': 'info'}, logging.INFO)):
+            with self.subTest(level=level), patch.dict('os.environ', {**env, **extra}, clear=True), \
+                    patch.object(entry, 'serve', finish):
+                entry.main([])
+                self.assertEqual(library.level, level)
+
+
+class LogFileTests(unittest.TestCase):
+    def test_the_log_is_kept_in_the_data_folder(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = logging.getLogger()
+        before = list(root.handlers)
+        path = Path(folder.name) / 'logs' / 'fetchtv-pvr.log'
+        entry._log_to_file(path)
+        added = [h for h in root.handlers if h not in before]
+        self.assertEqual(len(added), 1)
+        try:
+            logging.getLogger('fetchtv_pvr.test').warning('kept')
+            added[0].flush()
+            self.assertIn('WARNING fetchtv_pvr.test: kept', path.read_text())
+        finally:
+            root.removeHandler(added[0])
+            added[0].close()
+
+    def test_an_unwritable_log_folder_is_only_reported(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        blocker = Path(folder.name) / 'logs'
+        blocker.write_text('a file where the folder would be')
+        before = list(logging.getLogger().handlers)
+        with self.assertLogs('fetchtv_pvr', 'WARNING'):
+            entry._log_to_file(blocker / 'fetchtv-pvr.log')
+        self.assertEqual(logging.getLogger().handlers, before)
 
 
 if __name__ == '__main__':

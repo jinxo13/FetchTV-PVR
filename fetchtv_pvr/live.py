@@ -16,7 +16,7 @@ from pathlib import Path
 import aiohttp
 from pyfetchtv.api.json_objects.epg import Program
 
-from fetchtv_pvr.fetch import Booking, BookingFailed, FetchService, now_ms
+from fetchtv_pvr.fetch import DEFAULT_LAG_MINUTES, Booking, BookingFailed, BookingUnconfirmed, FetchService, now_ms
 from fetchtv_pvr.lineup import LineupChannel
 from fetchtv_pvr.playback import BoxStream, box_range
 from fetchtv_pvr.ts import (PACKET_SIZE, PAT_PID, ContinuityRestamper, DataStreamFilter, PacketAligner, Pat,
@@ -37,6 +37,8 @@ NEXT_BOOKING_GRACE = 60.0  # how long viewers wait for the next programme once t
 BACKLOG_SECONDS = 6.0  # a viewer joining a running channel starts this far back: ffmpeg probes 5 s of a stream
 MAX_BACKLOG_BYTES = 24 * 1024 * 1024
 KEYFRAME_WAIT_SECONDS = 3.0  # a new viewer waits this long for a keyframe before starting at a PAT instead
+SWEEP_SECONDS = 30.0  # how often recordings the box has not confirmed deleting are released again
+STUCK_BACKOFF_SECONDS = 120.0  # no new channel is booked for this long after a booking the box never recorded
 
 
 class LiveError(RuntimeError):
@@ -53,6 +55,10 @@ class _NotPlayableYet(Exception):
 
 class TunersBusy(LiveError):
     pass
+
+
+class NeverPlayable(LiveError):
+    """The box took a booking but never recorded it: its tuners may be stuck"""
 
 
 Start = tuple[int, bytes]  # where a viewer can start in some packets: an offset, and what to send before it
@@ -303,20 +309,22 @@ class LiveChannel:
 
     # ---- recordings ----
     async def _book(self, programme: Program) -> Booking:
-        booking = await self._fetch.book(self.channel, programme)
+        try:
+            booking = await self._fetch.book(self.channel, programme)
+        except BookingUnconfirmed:
+            self._manager.watch_late(programme)
+            raise
+        booking = self._manager.claim(booking)
         self._bookings.append(booking)
         self._manager.track(booking)
         return booking
 
     async def _release(self, bookings: list[Booking]) -> None:
         bookings = list(bookings)
-        try:
-            await self._fetch.release(bookings)
-        finally:
-            for booking in bookings:
-                if booking in self._bookings:
-                    self._bookings.remove(booking)
-                self._manager.untrack(booking)
+        for booking in bookings:
+            if booking in self._bookings:
+                self._bookings.remove(booking)
+        await self._manager.release(bookings)
 
     async def _book_next(self, programme: Program) -> tuple[Program, Booking]:
         """Book the programme after this one shortly before it starts, retrying while tuners are busy"""
@@ -353,7 +361,9 @@ class LiveChannel:
                 self._manager.background(self._release([finished]))  # it has stopped: free its disk space
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as error:
+            if isinstance(error, NeverPlayable):
+                self._manager.note_stuck()
             logger.exception('Live TV on %s stopped', self.channel.name)
             self._manager.background(self._manager.stop(self))
         finally:
@@ -363,21 +373,28 @@ class LiveChannel:
     async def _stream(self, booking: Booking, output: _Output) -> None:
         """Send a recording from the start until it has stopped and been read to the end"""
         aligner = PacketAligner()
+        first = True
 
         def send(chunk: bytes) -> None:
+            nonlocal first
+            if first:
+                first = False
+                logger.info('Recording %s on %s playable after %.1f s', booking.recording_id, self.channel.name,
+                            time.monotonic() - asked)
             packets = aligner.feed(chunk)
             if packets:
                 self._publish(output.process(packets))
 
         offset = 0
-        playable_deadline = time.monotonic() + PLAYABLE_TIMEOUT
+        asked = time.monotonic()
+        playable_deadline = asked + PLAYABLE_TIMEOUT
         stopped = self._fetch.stopped_event(booking.recording_id)
         while True:
             try:
                 offset = await self._read(booking, offset, send, stopped)
             except _NotPlayableYet:
                 if time.monotonic() >= playable_deadline:
-                    raise LiveError(f'Recording {booking.recording_id} never became playable') from None
+                    raise NeverPlayable(f'Recording {booking.recording_id} never became playable') from None
                 await asyncio.sleep(0.5)
                 continue
             if await self._finished(stopped):
@@ -449,7 +466,11 @@ class LiveManager:
         self._starting: dict[str, asyncio.Future] = {}
         self._stopping: dict[str, asyncio.Future] = {}  # channels whose recordings are being released
         self._owned: dict[int, Booking] = {}  # recordings made here, saved so a crash does not leave them
+        self._unreleased: dict[int, Booking] = {}  # owned ones no channel uses that the box has not confirmed deleting
+        self._late: dict[str, int] = {}  # programme id: until when (ms) to look for a booking the box took late
         self._tasks: set[asyncio.Task] = set()
+        self._sweeper: asyncio.Task | None = None
+        self.stuck_until = 0.0  # monotonic time until which no new channel is booked
         self.http: aiohttp.ClientSession | None = None
 
     def background(self, coroutine) -> asyncio.Task:
@@ -459,11 +480,15 @@ class LiveManager:
         task.add_done_callback(self._tasks.discard)
         return task
 
-    async def open(self) -> None:
+    async def open(self, sweep_seconds: float = SWEEP_SECONDS) -> None:
         self.http = aiohttp.ClientSession(auto_decompress=False)
         await self._release_leftovers()
+        self._sweeper = asyncio.create_task(self._sweep_every(sweep_seconds), name='live sweep')
 
     async def close(self) -> None:
+        if self._sweeper is not None:
+            self._sweeper.cancel()
+            await asyncio.gather(self._sweeper, return_exceptions=True)
         while self._channels:
             await self.stop(next(iter(self._channels.values())))
         if self._tasks:
@@ -474,6 +499,21 @@ class LiveManager:
     @property
     def channels(self) -> list[LiveChannel]:
         return list(self._channels.values())
+
+    @property
+    def unreleased_ids(self) -> set[int]:
+        """Recordings live TV has let go of that the box has not confirmed deleting yet"""
+        return set(self._unreleased)
+
+    @property
+    def stuck(self) -> bool:
+        """A recent booking was taken but never recorded: no new channel is booked for a while"""
+        return time.monotonic() < self.stuck_until
+
+    def note_stuck(self) -> None:
+        self.stuck_until = time.monotonic() + STUCK_BACKOFF_SECONDS
+        logger.warning('The box took a booking but never recorded it; its tuners may be stuck (restarting the box '
+                       'clears that). No new channel is booked for %d s', STUCK_BACKOFF_SECONDS)
 
     @property
     def temporary_ids(self) -> set[int]:
@@ -493,6 +533,8 @@ class LiveManager:
         return live, live.add_viewer()
 
     async def _start(self, channel: LineupChannel) -> LiveChannel:
+        if self.stuck:
+            raise TunersBusy('The box took a recent booking but never recorded it; its tuners may be stuck')
         await self._free_tuners()
         if len(self._channels) + len(self._starting) > self.tuner_count:
             raise TunersBusy(f'All {self.tuner_count} tuners are in use')
@@ -537,6 +579,69 @@ class LiveManager:
         else:
             await live.stop()
 
+    # ---- releasing recordings, and those left behind ----
+    async def release(self, bookings: list[Booking]) -> None:
+        """Release recordings no channel uses any more. Those the box has not confirmed deleting stay tracked (and
+        in the state file) and are released again by the sweep."""
+        try:
+            left = await self.fetch.release(bookings)
+        except Exception:
+            logger.exception('Could not release recordings %s', [b.recording_id for b in bookings])
+            left = [b for b in bookings if b.owned]
+        for booking in bookings:
+            if booking in left:
+                self._unreleased[booking.recording_id] = booking
+            else:
+                self._unreleased.pop(booking.recording_id, None)
+                self.untrack(booking)
+
+    def claim(self, booking: Booking) -> Booking:
+        """A booking of a programme reusing a recording live TV made itself (one being released, or one the box
+        took late) is live TV's own again, not the user's"""
+        if booking.owned:
+            self._late.pop(booking.program_id, None)
+            return booking
+        mine = self._unreleased.pop(booking.recording_id, None)
+        if mine is None and self._late.pop(booking.program_id, None) is None:
+            return booking
+        logger.info('Reusing recording %s made by live TV', booking.recording_id)
+        return Booking(booking.recording_id, booking.program_id, booking.url, owned=True)
+
+    def watch_late(self, programme: Program) -> None:
+        """Look out for a recording of the programme, in case the box takes the unconfirmed booking after all"""
+        self._late[str(programme.program_id)] = programme.end + DEFAULT_LAG_MINUTES * 60_000
+
+    async def sweep(self) -> None:
+        """Release again what the box has not confirmed deleting, and any booking it took late"""
+        if not self.fetch.connected:
+            return
+        await self._find_late()
+        if self._unreleased:
+            await self.release(list(self._unreleased.values()))
+
+    async def _find_late(self) -> None:
+        for program_id in [p for p, until in self._late.items() if until < now_ms()]:
+            del self._late[program_id]  # its programme has ended
+        for program_id in [*self._late]:  # a copy: entries are removed meanwhile
+            recording_id = await self.fetch.late_recording(program_id)
+            if recording_id is None:
+                continue
+            del self._late[program_id]
+            if recording_id in self._owned:
+                continue  # live TV booked it again meanwhile
+            logger.warning('The box took an unconfirmed booking after all (recording %s): removing it', recording_id)
+            booking = Booking(recording_id, program_id, '', owned=True)
+            self.track(booking)
+            self._unreleased[recording_id] = booking
+
+    async def _sweep_every(self, seconds: float) -> None:
+        while True:
+            await asyncio.sleep(seconds)
+            try:
+                await self.sweep()
+            except Exception:
+                logger.exception('Could not release recordings')
+
     # ---- recordings left behind by a crash ----
     def track(self, booking: Booking) -> None:
         if booking.owned:
@@ -564,7 +669,9 @@ class LiveManager:
         except (OSError, ValueError, KeyError, TypeError):
             logger.warning('Ignoring unreadable %s', self._state_file)
             return
+        for booking in leftovers:
+            self._owned[booking.recording_id] = booking
         if leftovers:
             logger.info('Removing %d recordings left by a previous run', len(leftovers))
-            await self.fetch.release(leftovers)
+            await self.release(leftovers)
         self.save_state()

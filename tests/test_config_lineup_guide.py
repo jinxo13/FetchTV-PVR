@@ -17,7 +17,7 @@ class SettingsTests(unittest.TestCase):
     def test_defaults(self):
         settings = Settings.from_env(CREDENTIALS)
         self.assertEqual((settings.port, settings.tuner_count, settings.idle_seconds, settings.base_url),
-                         (5004, 2, 20, None))
+                         (5004, 2, 3, None))
         self.assertEqual(settings.channels_file, Path('data/channels.json'))
         self.assertEqual(settings.state_file, Path('data/state.json'))
 
@@ -34,6 +34,13 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((settings.base_url, settings.data_dir, settings.log_level), ('http://h:6000', Path('/d'),
                                                                                        'DEBUG'))
         self.assertEqual((settings.terminal_id, settings.timezone, settings.friendly_name), ('t', 'UTC', 'X'))
+
+    def test_log_levels(self):
+        defaults = Settings.from_env(CREDENTIALS)
+        self.assertEqual((defaults.log_level, defaults.pyfetchtv_log_level), ('INFO', 'WARNING'))
+        settings = Settings.from_env(dict(CREDENTIALS, PYFETCHTV_LOG_LEVEL=' info '))
+        self.assertEqual(settings.pyfetchtv_log_level, 'INFO')
+        self.assertEqual(settings.log_file, Path('data') / 'logs' / 'fetchtv-pvr.log')
 
     def test_discovery_and_trusted_proxies(self):
         defaults = Settings.from_env(CREDENTIALS)
@@ -54,7 +61,8 @@ class SettingsTests(unittest.TestCase):
         for env in ({}, {'ACTIVATION_CODE': 'x'}, dict(CREDENTIALS, PORT='abc'), dict(CREDENTIALS, PORT='0'),
                     dict(CREDENTIALS, BASE_URL='ftp://x'), dict(CREDENTIALS, DISCOVERY='maybe'),
                     dict(CREDENTIALS, TRUSTED_PROXIES='caddy'), dict(CREDENTIALS, HDHOMERUN='no'),
-                    dict(CREDENTIALS, NEXTPVR_PIN='12'), dict(CREDENTIALS, NEXTPVR_PIN='abcd')):
+                    dict(CREDENTIALS, NEXTPVR_PIN='12'), dict(CREDENTIALS, NEXTPVR_PIN='abcd'),
+                    dict(CREDENTIALS, LOG_LEVEL='loud'), dict(CREDENTIALS, PYFETCHTV_LOG_LEVEL='all')):
             with self.subTest(env=env), self.assertRaises(ConfigError):
                 Settings.from_env(env)
 

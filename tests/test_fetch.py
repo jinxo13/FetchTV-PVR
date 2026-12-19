@@ -1,12 +1,15 @@
 import asyncio
+import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
-from pyfetchtv.api.const.message_types import MessageTypeIn
+from pyfetchtv.api.const.message_types import MessageType, MessageTypeIn
+from pyfetchtv.api.fetchtv_interface import SubscriberMessage
 
 from fetchtv_pvr import fetch
 from fetchtv_pvr.config import Settings
-from fetchtv_pvr.fetch import Booking, BookingFailed, FetchError, FetchService
+from fetchtv_pvr.fetch import Booking, BookingFailed, BookingUnconfirmed, FetchError, FetchService, device_id
 from fetchtv_pvr.guide import Guide
 from tests.fakes import TERMINAL_ID, FakeClient, epg, lineup_channel, message, row
 
@@ -34,10 +37,47 @@ class FetchServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.client.closed)
 
     async def test_book_records_the_programme(self):
-        booking = await self.service.book(lineup_channel(), programme())
+        with self.assertLogs('fetchtv_pvr.fetch', 'INFO') as logs:
+            booking = await self.service.book(lineup_channel(), programme())
+        self.assertIn('Asking the box to record News on ABC TV HD (programme 5)', logs.output[0])
+        self.assertTrue(any('(recording 1001, ' in line for line in logs.output))
         self.assertEqual(booking, Booking(1001, '5', 'http://box/web/1001.mpg', owned=True))
         params = self.box.booked[0]
         self.assertEqual((params.channel_id, params.program_id, params.epg_program_id), ('50000001', 5, 'e5'))
+
+    async def test_book_waits_for_the_box_to_list_the_recording(self):
+        def confirmed_first(params):  # like the box: the confirmation comes just before the update that lists it
+            threading.Timer(0.1, self.box.add_recording, args=(1001, params.program_id)).start()
+            return [message(MessageTypeIn.RECORD_PROGRAM_SUCCESS, id=1001, program_id=params.program_id)]
+        self.box.reply = confirmed_first
+        booking = await self.service.book(lineup_channel(), programme())
+        self.assertEqual(booking, Booking(1001, '5', 'http://box/web/1001.mpg', owned=True))
+
+    async def test_book_uses_the_box_pyfetchtv_has_now(self):
+        new = self.client.replace_box()  # a reconnect: the old copy no longer follows the box's messages
+        with self.assertLogs('fetchtv_pvr.fetch', 'INFO') as logs:
+            booking = await self.service.book(lineup_channel(), programme())
+        self.assertIn('The box sent its whole state again: using it', logs.output[0])
+        self.assertEqual(booking, Booking(1001, '5', 'http://box/web/1001.mpg', owned=True))
+        self.assertEqual(len(new.booked), 1)
+        self.assertEqual(self.box.booked, [])
+        self.assertIs(self.service.box, new)
+
+    async def test_booking_never_listed_is_unconfirmed(self):
+        def confirmed_only(params):
+            return [message(MessageTypeIn.RECORD_PROGRAM_SUCCESS, id=1001, program_id=params.program_id)]
+        self.box.reply = confirmed_only
+        with (patch.object(fetch, 'LISTED_TIMEOUT', 0.05), patch.object(fetch, 'LISTED_POLL', 0.01),
+              self.assertRaises(BookingUnconfirmed)):
+            await self.service.book(lineup_channel(), programme())
+
+    async def test_existing_recording_never_listed_fails(self):
+        recording = self.box.add_recording(77, 5, future=True)
+        del self.box.recordings.items[77]
+        self.box.recordings.future[77] = recording
+        with (patch.object(fetch, 'LISTED_TIMEOUT', 0.05), patch.object(fetch, 'LISTED_POLL', 0.01),
+              self.assertRaises(BookingFailed)):
+            await self.service.book(lineup_channel(), programme())
 
     async def test_book_failure(self):
         self.box.reply = self.box.reply_failure
@@ -61,8 +101,86 @@ class FetchServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unconfirmed_booking_not_in_the_schedule_fails(self):
         self.box.reply = None
-        with patch.object(fetch, 'BOOK_TIMEOUT', 0.05), self.assertRaises(BookingFailed):
+        with patch.object(fetch, 'BOOK_TIMEOUT', 0.05), self.assertRaises(BookingUnconfirmed):
             await self.service.book(lineup_channel(), programme())
+
+    async def test_a_late_recording_is_one_not_deleted_and_not_the_users(self):
+        self.assertIsNone(await self.service.late_recording('5'))
+        self.box.add_recording(90, 5, future=False, pending_delete=True)
+        self.box.add_recording(91, 5, future=True)
+        self.service.keep(91)
+        self.assertIsNone(await self.service.late_recording('5'))
+        self.box.add_recording(92, 5, future=True)
+        self.assertEqual(await self.service.late_recording('5'), 92)
+
+    async def test_the_box_messages_and_its_running_recordings_are_logged(self):
+        with self.assertLogs('fetchtv_pvr.fetch', 'INFO') as logs:
+            self.box.recordings.active[:] = [8, 3]
+            self.client.publish(message(MessageTypeIn.RECORD_PROGRAM_START, id=3, program_id=4))
+            await asyncio.sleep(0.01)
+            self.client.publish(message(MessageTypeIn.RECORD_PROGRAM_START, id=8, program_id=6))
+            await asyncio.sleep(0.01)
+            self.box.recordings.active[:] = []
+            self.client.publish(SubscriberMessage(0, [{'id': 3}], MessageType.RECORDINGS,
+                                                  MessageTypeIn.RECORDINGS_DELETE, TERMINAL_ID))
+            await asyncio.sleep(0.01)
+        lines = [line.split(':', 2)[2] for line in logs.output]
+        self.assertEqual(lines, ['Box reports RECORD_PROGRAM_START for recording 3 (programme 4)',
+                                 'Box is recording [3, 8]',
+                                 'Box reports RECORD_PROGRAM_START for recording 8 (programme 6)',
+                                 'Box confirms deleting recordings [3]', 'Box is recording nothing'])
+
+    async def test_a_stop_the_box_does_not_report_is_logged(self):
+        self.box.add_recording(5, 5, future=False)
+        with patch.object(fetch, 'STOP_TIMEOUT', 0.05), self.assertLogs('fetchtv_pvr.fetch', 'INFO') as logs:
+            await self.service.release([Booking(5, 'other', 'u', owned=True)])  # cancels a programme it lacks
+        self.assertIn('Cancelling recording 5 (programme other)', logs.output[0])
+        self.assertIn('did not report recording 5 stopping', logs.output[1])
+        self.assertIn('Deleting recordings [5]', logs.output[2])
+
+    async def test_gone(self):
+        self.box.add_recording(10, 1, future=False)
+        self.assertFalse(self.service.gone(10), 'listed')
+        self.assertTrue(self.service.gone(11), 'not listed at all')
+        self.box.add_recording(12, 1, future=False, pending_delete=True)
+        self.assertTrue(self.service.gone(12))
+        self.box.recordings.active.append(12)
+        self.assertFalse(self.service.gone(12), 'still recording')
+        self.box.add_recording(13, 1, future=True)
+        self.client.publish(SubscriberMessage(0, [{'id': 13}, {'name': 'no id'}], MessageType.RECORDINGS,
+                                              MessageTypeIn.RECORDINGS_DELETE, TERMINAL_ID))
+        await asyncio.sleep(0.01)
+        self.assertTrue(self.service.gone(13), 'the box said it deleted it')
+
+    async def test_release_reports_what_the_box_did_not_confirm(self):
+        booking = await self.service.book(lineup_channel(), programme())
+        self.box.delete_reply = False
+        with patch.object(fetch, 'DELETE_TIMEOUT', 0.1), self.assertLogs('fetchtv_pvr.fetch', 'WARNING'):
+            self.assertEqual(await self.service.release([booking]), [booking])
+        self.box.delete_reply = True
+        self.assertEqual(await self.service.release([booking]), [])
+        self.assertEqual(self.box.deleted, [booking.recording_id] * 2)
+        self.assertEqual(await self.service.release([booking]), [], 'gone: nothing sent again')
+        self.assertEqual(len(self.box.deleted), 2)
+
+    async def test_release_of_a_booking_that_never_started(self):
+        # the next programme, booked ahead: the box cancels it, has no file, and confirms deleting nothing
+        self.box.add_recording(8, '8', future=True)
+        self.box.delete_reply = False
+        booking = Booking(8, '8', 'u', owned=True)
+        self.assertEqual(await self.service.release([booking]), [])
+        self.assertEqual((self.box.cancelled, self.box.deleted), (['8'], [8]))
+        self.assertEqual(await self.service.release([booking]), [], 'gone: nothing sent again')
+        self.assertEqual(self.box.deleted, [8])
+
+    async def test_a_cancelled_recording_that_had_started_waits_for_its_delete(self):
+        self.box.add_recording(9, '9', future=True)
+        self.client.publish(message(MessageTypeIn.RECORD_PROGRAM_START, id=9, program_id='9'))
+        await asyncio.sleep(0.02)
+        self.box.delete_reply = False
+        booking = Booking(9, '9', 'u', owned=True)
+        with patch.object(fetch, 'DELETE_TIMEOUT', 0.1), self.assertLogs('fetchtv_pvr.fetch', 'WARNING'):
+            self.assertEqual(await self.service.release([booking]), [booking])
 
     async def test_release_cancels_and_deletes_only_owned_recordings(self):
         owned = await self.service.book(lineup_channel(), programme())
@@ -71,9 +189,10 @@ class FetchServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.box.cancelled, self.box.deleted), ([owned.program_id], [owned.recording_id]))
 
     async def test_release_of_a_stopped_recording_only_deletes_it(self):
+        self.box.add_recording(5, '5', future=False)
         booking = Booking(5, '5', 'u', owned=True)
         self.service.stopped_event(5).set()
-        await self.service.release([booking])
+        self.assertEqual(await self.service.release([booking]), [])
         self.assertEqual((self.box.cancelled, self.box.deleted), ([], [5]))
 
     async def test_stop_events_are_tracked(self):
@@ -209,3 +328,27 @@ class StartTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DeviceIdTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.settings = Settings.from_env({'ACTIVATION_CODE': 'c', 'PIN': 'p', 'DATA_DIR': folder.name})
+
+    def test_made_once_and_kept(self):
+        with self.assertLogs('fetchtv_pvr.fetch', 'INFO'):
+            made = device_id(self.settings)
+        self.assertRegex(made, r'^[0-9a-f]{16}$')
+        self.assertEqual(self.settings.device_id_file.read_text(), made + '\n')
+        self.assertEqual(device_id(self.settings), made)
+        self.settings.device_id_file.write_text('  \n')
+        with self.assertLogs('fetchtv_pvr.fetch', 'INFO'):
+            self.assertNotEqual(device_id(self.settings), made, 'an empty file gets a new one')
+
+    async def test_the_client_logs_in_with_it(self):
+        client = FakeClient(login_ok=False)
+        with patch.object(fetch, 'FetchTV', return_value=client) as made, \
+                self.assertLogs('fetchtv_pvr.fetch', 'INFO'), self.assertRaises(FetchError):
+            await FetchService(self.settings).start()
+        self.assertEqual(made.call_args.kwargs, {'device_id': self.settings.device_id_file.read_text().strip()})

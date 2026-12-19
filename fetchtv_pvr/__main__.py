@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 import signal
 import sys
 
@@ -19,6 +21,9 @@ from fetchtv_pvr.nextpvr import NextPvr
 from fetchtv_pvr.web import create_app
 
 logger = logging.getLogger('fetchtv_pvr')
+LOG_FORMAT = '%(asctime)s %(levelname)s %(name)s: %(message)s'
+LOG_FILE_BYTES = 5 * 1024 * 1024
+LOG_FILES_KEPT = 3  # older files besides the current one
 
 
 def discovery_info(settings: Settings, fetch: FetchService):
@@ -74,6 +79,18 @@ async def serve(settings: Settings, fetch: FetchService | None = None, stop: asy
             await artwork.close()
 
 
+def _log_to_file(path: Path) -> None:
+    """Keep the log in the data folder as well, so it outlives the container"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(path, maxBytes=LOG_FILE_BYTES, backupCount=LOG_FILES_KEPT, encoding='utf-8')
+    except OSError as error:
+        logger.warning('Not keeping a log file at %s: %s', path, error)
+        return
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    logging.getLogger().addHandler(handler)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ['scan']:
@@ -84,8 +101,9 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as error:
         print(f'Configuration error: {error}', file=sys.stderr)
         return 2
-    logging.basicConfig(level=settings.log_level, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
-    logging.getLogger('pyfetchtv').setLevel(max(logging.WARNING, logging.getLogger().level))
+    logging.basicConfig(level=settings.log_level, format=LOG_FORMAT)
+    _log_to_file(settings.log_file)
+    logging.getLogger('pyfetchtv').setLevel(settings.pyfetchtv_log_level)
     try:
         asyncio.run(serve(settings))
     except (FetchError, LineupError) as error:

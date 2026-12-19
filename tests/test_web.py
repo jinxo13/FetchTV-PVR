@@ -1,4 +1,3 @@
-import dataclasses
 import unittest
 from types import SimpleNamespace
 
@@ -9,7 +8,7 @@ from fetchtv_pvr.fetch import BookingFailed
 from fetchtv_pvr.guide import Guide
 from fetchtv_pvr.live import NoProgramme, TunersBusy, Viewer
 from fetchtv_pvr.discovery import device_id
-from fetchtv_pvr.web import create_app, playlist_text
+from fetchtv_pvr.web import create_app
 from tests.fakes import TERMINAL_ID, epg, lineup_channel, row
 
 SETTINGS = Settings.from_env({'ACTIVATION_CODE': 'c', 'PIN': 'p', 'TZ': 'UTC'})
@@ -43,6 +42,8 @@ class StubLiveChannel:
 class StubLive:
     def __init__(self):
         self.error = None
+        self.stuck = False
+        self.unreleased_ids: set[int] = set()
         self.chunks = [b'a' * 188, b'b' * 188]
         self.watching = []
 
@@ -110,31 +111,6 @@ class WebTests(AioHTTPTestCase):
             self.assertEqual(response.status, 503)
             self.assertTrue(response.headers['X-HDHomeRun-Error'].startswith(code))
 
-    async def test_channel_playlist(self):
-        response = await self.client.get('/play/7.1.m3u')
-        self.assertEqual(response.status, 200)
-        self.assertEqual(response.content_type, 'audio/x-mpegurl')
-        self.assertEqual(response.headers['Content-Disposition'], 'attachment; filename="7.1 Seven  Co.m3u"')
-        base = str(self.client.make_url('')).rstrip('/')
-        self.assertEqual(await response.text(),
-                         '#EXTM3U\n#EXTINF:-1 tvg-chno="7.1" tvg-name="Seven & Co" tvg-logo="http://logo",'
-                         f'7.1 Seven & Co\n{base}/auto/v7.1\n')
-        self.assertEqual((await self.client.get('/play/99.m3u')).status, 404)
-        self.assertEqual(self.live.watching, [])  # a playlist starts nothing
-
-    async def test_all_playlist(self):
-        response = await self.client.get('/playlist.m3u')
-        self.assertEqual(response.headers['Content-Disposition'], 'attachment; filename="channels.m3u"')
-        lines = (await response.text()).splitlines()
-        self.assertEqual(lines[0], '#EXTM3U')
-        self.assertEqual([line.rsplit('/', 1)[1] for line in lines[2::2]], ['v20', 'v7.1'])
-
-    def test_playlist_text_keeps_one_line_per_entry(self):
-        channel = dataclasses.replace(lineup_channel(name='Odd "name"\nhere'), logo_url='')
-        self.assertEqual(playlist_text('http://tv.example.lan', [channel]),
-                         "#EXTM3U\n#EXTINF:-1 tvg-chno=\"20\" tvg-name=\"Odd 'name' here\",20 Odd 'name' here\n"
-                         'http://tv.example.lan/auto/v20\n')
-
     async def test_guide(self):
         response = await self.client.get('/guide.xml')
         self.assertEqual(response.content_type, 'application/xml')
@@ -157,12 +133,24 @@ class WebTests(AioHTTPTestCase):
         page = await response.text()
         self.assertIn('Lounge &lt;1&gt;', page)
         self.assertIn('Seven &amp; Co', page)
-        self.assertIn('<a href="/play/7.1.m3u"', page)
-        self.assertIn('<a href="/playlist.m3u">', page)
+        self.assertNotIn('.m3u', page)  # no play or stream links
+        self.assertRegex(page, r'<h1>[^<]* <small class="version">v\d+\.\d+\.\d+</small></h1>')
+        self.assertIn('<a href="/" aria-current="page">Info</a><a href="/logs">Logs</a></nav>', page)
+        self.assertEqual((await self.client.get('/playlist.m3u')).status, 404)
         self.assertIn("default-src 'none'", response.headers['Content-Security-Policy'])
         self.assertEqual(response.headers['X-Frame-Options'], 'DENY')
+        self.assertNotIn('tuners may be stuck', page)
         self.fetch.connected = False
         self.assertEqual((await self.client.get('/health')).status, 503)
+
+    async def test_status_warns_of_stuck_tuners_and_recordings_not_deleted(self):
+        self.live.stuck = True
+        self.live.unreleased_ids = {12, 5}
+        status = await (await self.client.get('/status.json')).json()
+        self.assertEqual((status['tuners_stuck'], status['awaiting_delete']), (True, [5, 12]))
+        page = await (await self.client.get('/')).text()
+        self.assertIn('its tuners may be stuck', page)
+        self.assertIn('the box has not confirmed deleting:</b> 5, 12.', page)
 
 
 class ConfiguredBaseUrlTests(AioHTTPTestCase):

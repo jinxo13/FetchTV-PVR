@@ -22,10 +22,11 @@ which is git-ignored; read it too if it exists.
   - `playback.py`: reading the box's files exactly (null packets, packet-aligned ranges) and the recording proxy.
   - `artwork.py`: show and movie pictures and details from TMDB, matched by title, kept in `data/artwork/`, user
     corrections; `facts` gives the guide and the NextPVR API what is kept (movie, year, genres, overview).
-  - `guide.py` (guide index + XMLTV), `lineup.py` (channels.json / automatic), `web.py` (HTTP), `config.py`.
+  - `guide.py` (guide index + XMLTV), `lineup.py` (channels.json / automatic), `web.py` (HTTP), `config.py`,
+    `logview.py` (the `/logs` page: reads the log file and sorts entries into kinds of event).
 - `tests/`: offline unittest suite (fakes of pyfetchtv and of the box's DLNA server).
 - `tools/sonar_scan.sh`, `tools/sonar_issues.py`: SonarQube scan and report.
-- `data/` (git-ignored): `channels.json`, `state.json`, `nextpvr-ids.json`, `nextpvr-sessions.json`, `artwork/`
+- `data/` (git-ignored): `channels.json`, `state.json`, `nextpvr-ids.json`, `nextpvr-sessions.json`, `logs/`, `artwork/`
   (TMDB matches in `index.json`, and the pictures).
 
 ## Commands
@@ -40,7 +41,7 @@ docker compose up -d --build                                          # deploy (
 ## Related repos (local checkouts under `~/git`)
 
 - `pyfetchtv`: Fetch cloud API and websocket control library. The image and `pip install` take it from PyPI,
-  0.7.2 or newer (`pyproject.toml`). Fixes listed under "pyfetchtv changes needed" in the findings are made in the
+  0.7.3 or newer (`pyproject.toml`). Fixes listed under "pyfetchtv changes needed" in the findings are made in the
   local checkout, with offline tests, and released with a new tag (a GitHub release publishes it to PyPI); raise
   the lower bound when this project needs the fix.
 - `FetchTV-Helpers`: UPnP/DLNA download of recordings.

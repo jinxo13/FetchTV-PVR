@@ -17,6 +17,15 @@ next one and joins the two recordings on the broadcaster's clock (PCR), so viewi
 Viewers of the same channel share one recording. When the last viewer leaves, the recordings it made are
 cancelled and deleted after `IDLE_SECONDS`. It never changes what is on the TV.
 
+The box's control connection drops now and then, and a cancel or delete sent while it is down is lost without an
+error. A live TV recording therefore stays on the server's list (and in `data/state.json`) until the box confirms
+deleting it; one it has not confirmed is cancelled and deleted again every 30 seconds, and the status page lists it.
+When the box does not answer a booking in time, the server looks out for that recording until the programme ends
+and deletes it if the box took the booking after all. When the box takes a booking but never records it (its tuners
+can get stuck that way until it is restarted), no new channel is started for two minutes, so media servers trying
+again do not pile up bookings; the status page says so. The log is also kept in `data/logs/fetchtv-pvr.log` (5 MB,
+and three older files), so it outlives the container.
+
 Recordings are made per multiplex: the box has 3 tuners and up to 6 recordings. `TUNER_COUNT` (default 2) limits
 how many channels can be watched at once, leaving a tuner for the box's own scheduled recordings. Your own
 recordings are never cancelled or deleted: if the programme is already being recorded, that recording is used.
@@ -45,7 +54,7 @@ each media server: adding both to one Jellyfin shows every channel twice. Plex o
 
 1. Put your Fetch activation code and PIN in `.env` (see `.env.example`).
 2. Choose your channels: run the channel scan (see [Channels](#channels)), or write `data/channels.json`.
-3. Start it with Docker Compose (the build installs [pyfetchtv](https://pypi.org/project/pyfetchtv/) 0.7.2 or newer
+3. Start it with Docker Compose (the build installs [pyfetchtv](https://pypi.org/project/pyfetchtv/) 0.7.3 or newer
    from PyPI; build with `--no-cache` to take a newer release):
 
    ```sh
@@ -144,11 +153,12 @@ and in `.env`: `TRUSTED_PROXIES=172.16.0.0/12` (Docker's networks, where the pro
 | `DISCOVERY` | `true` | answer HDHomeRun discovery on UDP port 65001 (tuner mode) |
 | `TRUSTED_PROXIES` | | reverse proxies whose `X-Forwarded-Proto`/`-Host` are used, e.g. `172.16.0.0/12` |
 | `TUNER_COUNT` | `2` | channels that can be watched at once |
-| `IDLE_SECONDS` | `20` | how long a channel keeps recording after its last viewer leaves |
+| `IDLE_SECONDS` | `3` | how long a channel keeps recording after its last viewer leaves: only long enough for a player that reconnects at once (Jellyfin does), so the recording ends when watching stops |
 | `TERMINAL_ID` | | which box, if the account has several |
 | `TZ` | `Australia/Sydney` | time zone of the guide's times (e.g. `Australia/Perth`) |
-| `DATA_DIR` | `data` (`/data` in Docker) | `channels.json`, state, and the NextPVR id numbers |
-| `LOG_LEVEL` | `INFO` | |
+| `DATA_DIR` | `data` (`/data` in Docker) | `channels.json`, state, the NextPVR id numbers, TMDB matches, the log, and `device-id` (this server's own id for Fetch, made at first start) |
+| `LOG_LEVEL` | `INFO` | `INFO` logs bookings, cancels, deletes, the box's recording messages and running recordings, time to first picture, and NextPVR calls that change something (`DEBUG` adds the rest) |
+| `PYFETCHTV_LOG_LEVEL` | `WARNING` | `INFO` also logs every message to and from the box (for tests) |
 
 ## Channels
 
@@ -205,9 +215,9 @@ ignored. The status page lists the ids in use; `data/scan-report.txt` lists the 
 | `/guide.xml` (also `/xmltv.xml`) | XMLTV guide, channel ids are the channel numbers |
 | `/service?method=…` | NextPVR API (v5, JSON): sessions, channels, listings, recordings, series, settings |
 | `/live?channeloid=<id>`, `/live?recording=<id>` | NextPVR live stream, and recordings played from the box (byte ranges work) |
-| `/play/<number>.m3u`, `/playlist.m3u` | a channel, or all of them, as a playlist for VLC and other players |
 | `/artwork/poster?title=…`, `/artwork/landscape?title=…`, `/artwork` | show and movie pictures from TMDB, and the page to correct matches (with `TMDB_API_KEY`) |
-| `/`, `/status.json`, `/health` | status |
+| `/`, `/status.json`, `/health` | status (the Info tab of the web page, which also has Artwork and Logs tabs) |
+| `/logs` | the end of the log, newest first, chosen by level (errors, warnings), kind of event (bookings, the box's reports, connection, live TV, NextPVR, artwork) and text |
 
 ## Development
 
