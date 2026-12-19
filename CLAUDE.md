@@ -38,9 +38,10 @@ docker compose up -d --build                                          # deploy (
 
 ## Related repos (local checkouts under `~/git`)
 
-- `pyfetchtv`: Fetch cloud API and websocket control library. The image and `pip install` take the GitHub
-  release pinned in `pyproject.toml` (v0.7.1). Fixes listed under "pyfetchtv changes needed" in the findings
-  are made in the local checkout, with offline tests, released with a new tag, then the pin is raised.
+- `pyfetchtv`: Fetch cloud API and websocket control library. The image and `pip install` take it from PyPI,
+  0.7.2 or newer (`pyproject.toml`). Fixes listed under "pyfetchtv changes needed" in the findings are made in the
+  local checkout, with offline tests, and released with a new tag (a GitHub release publishes it to PyPI); raise
+  the lower bound when this project needs the fix.
 - `FetchTV-Helpers`: UPnP/DLNA download of recordings.
 - `FetchTVWeb`: the current Flask UI, to be replaced by this project's web UI.
 
