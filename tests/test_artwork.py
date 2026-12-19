@@ -110,6 +110,9 @@ class MatchingTests(unittest.TestCase):
         results = [result('tv', 2, 'The Office', popularity=99), result('tv', 3, 'Office', popularity=1)]
         self.assertEqual(choose('Office', results, Hint())['id'], 3)  # an exact match beats a loose one
         self.assertIsNone(choose('', [result('tv', 4, '')], Hint()))
+        old_film = [result('movie', 5, 'The Common Cause')]
+        self.assertIsNone(choose('Common Cause', old_film, Hint(minutes=30)))
+        self.assertEqual(choose('Common Cause', old_film, Hint(minutes=90))['id'], 5)
 
     def test_without_prefix(self):
         self.assertEqual(without_prefix("Agatha Christie's Murder On The Orient Express"),

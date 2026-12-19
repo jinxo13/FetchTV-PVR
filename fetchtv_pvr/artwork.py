@@ -124,9 +124,10 @@ def choose(title: str, results: list[dict], hint: Hint) -> dict | None:
     if not wanted:
         return None
     matches = [r for r in shows if wanted in _titles(r)]
-    if not matches:
+    if not matches:  # a loose match on a movie needs a programme that looks like one ('Common Cause', 1919)
         wanted = loose(title)
-        matches = [r for r in shows if wanted in {loose(t) for t in _titles(r)}]
+        matches = [r for r in shows if wanted in {loose(t) for t in _titles(r)}
+                   and (r.get('media_type') == 'tv' or hint.media == 'movie')]
     if not matches:
         return None
     kind = hint.media
