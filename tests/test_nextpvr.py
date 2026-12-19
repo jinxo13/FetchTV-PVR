@@ -11,6 +11,7 @@ from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase
 
 from fetchtv_pvr import fetch, nextpvr
+from fetchtv_pvr.artwork import Facts
 from fetchtv_pvr.config import Settings
 from fetchtv_pvr.fetch import FetchService, now_ms
 from fetchtv_pvr.ids import IdMap
@@ -175,6 +176,18 @@ class StubLive:
         return set(self.temporary)
 
 
+class StubArtwork:
+    """Artwork.facts: the given facts for every title, and the hints it was asked with"""
+
+    def __init__(self, facts):
+        self.answer = facts
+        self.asked = []
+
+    def facts(self, title, hint):
+        self.asked.append((title, hint))
+        return self.answer
+
+
 class ApiTests(AioHTTPTestCase):
     async def get_application(self):
         start = now_ms()
@@ -331,6 +344,29 @@ class ApiTests(AioHTTPTestCase):
         self.assertEqual((item['status'], item['channelId'], item['played'], item['file']),
                          ('ready', 1, True, '101.ts'))
         self.assertEqual((item['recurring'], item['recurringParent']), (True, self.api.ids.number('recurring', 'S9')))
+
+    async def test_tmdb_facts_in_listings_and_recordings(self):
+        movie = StubArtwork(Facts(movie=True, year=2008, genres=('Thriller', 'drama'), overview='A CIA agent.'))
+        guide = self.service.guide()
+        now = next(p for p in guide.programmes(500001) if p.title == 'Now')
+        item = self.api.listing_json(self.channels[0], now, {}, movie)
+        self.assertEqual((item['genres'], item['year'], item['description']),
+                         (['Drama', 'Movie', 'Thriller'], 2008, 'A synopsis'))  # the guide's own text first
+        self.assertEqual(movie.asked[0][1].episodic, True)
+        with patch.object(type(now), 'synopsis', property(lambda _self: '')):
+            self.assertEqual(self.api.listing_json(self.channels[0], now, {}, movie)['description'], 'A CIA agent.')
+        plain = self.api.listing_json(self.channels[0], now, {}, StubArtwork(None))
+        self.assertEqual((plain['genres'], 'year' in plain, plain['description']), (['Drama'], False, 'A synopsis'))
+
+        self.add(101, 1, future=False, name='Body Of Lies', description='')
+        recording = self.api.recordings()[0]
+        item = self.api.recording_json(recording, movie)
+        self.assertEqual((item['genres'], item['year'], item['desc']),
+                         (['Movie', 'Thriller', 'drama'], 2008, 'A CIA agent.'))
+        self.assertEqual(movie.asked[-1][0], 'Body Of Lies')
+        self.assertEqual((movie.asked[-1][1].episodic, movie.asked[-1][1].minutes), (False, 60))
+        plain = self.api.recording_json(recording)
+        self.assertEqual((plain['genres'], 'year' in plain), ([], False))
 
     async def test_a_recording_on_another_id_of_a_lineup_channel_uses_the_lineup_channel(self):
         self.box_fake.dvb_channels['50000009'] = SimpleNamespace(epg_id=500001)

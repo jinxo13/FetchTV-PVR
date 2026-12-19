@@ -1,15 +1,18 @@
+import asyncio
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
 from fetchtv_pvr.artwork import (DETAILS_MAX_AGE_SECONDS, ERROR_RETRY_SECONDS, NOT_FOUND_RETRY_SECONDS, Artwork,
-                                 ArtworkError, Hint, choose, guide_hints, likeness, loose, normalise, parse_reference,
-                                 shorter_queries, summarise, tmdb_link, without_prefix)
+                                 ArtworkError, Facts, Hint, choose, guide_hints, likeness, loose, normalise,
+                                 parse_reference, programme_hint, shorter_queries, summarise, tmdb_link,
+                                 without_prefix)
 from fetchtv_pvr.config import Settings
 from fetchtv_pvr.guide import Guide
 from fetchtv_pvr.web import create_app
@@ -85,7 +88,23 @@ class Clock:
         return self.now
 
 
+MOVIE_DETAILS = {'id': 12113, 'title': 'Body of Lies', 'release_date': '2008-10-10', 'runtime': 128,
+                 'overview': 'A CIA agent.', 'genres': [{'id': 1, 'name': 'Thriller'}, {'id': 2, 'name': 'Drama'}]}
+
+
 class MatchingTests(unittest.TestCase):
+    def test_facts_genres(self):
+        facts = Facts(movie=True, genres=('Thriller', 'drama'))
+        self.assertEqual(facts.genres_with('Drama'), ['Drama', 'Movie', 'Thriller'])
+        self.assertEqual(facts.genres_with(None), ['Movie', 'Thriller', 'drama'])
+        self.assertEqual(Facts(genres=('Kids',)).genres_with('Children'), ['Children', 'Kids'])
+        self.assertEqual(Facts().genres_with(''), [])
+
+    def test_programme_hint(self):
+        self.assertEqual(programme_hint('Drama', '2', '', 0, 30 * 60000), Hint('Drama', True, 30))
+        self.assertEqual(programme_hint(None, '', '0', 0, 128 * 60000), Hint('', False, 128))
+        self.assertEqual(programme_hint('News', None, None, None, None), Hint('News', False, 0))
+
     def test_normalise(self):
         self.assertEqual(normalise('Kath & Kim'), 'kath and kim')
         self.assertEqual(normalise("  Grey's  Anatomy! "), 'grey s anatomy')
@@ -403,6 +422,54 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
         (self.path / 'tv-82728-details.json').write_text('not json')
         self.assertEqual((await self.art.details('Bluey'))['name'], 'Bluey')
 
+    async def test_facts_use_only_what_is_kept(self):
+        long_film, short = Hint('Drama', False, 130), Hint('Drama', False, 30)
+        self.assertIsNone(self.art.facts('Body Of Lies', long_film), 'nothing looked up yet')
+        self.assertEqual(self.tmdb.searches, [], 'and facts do not look it up')
+        self.tmdb.results['Body Of Lies'] = [result('movie', 12113, 'Body of Lies', year='2008')]
+        await self.art.image('Body Of Lies', 'poster', long_film)
+        self.assertEqual(self.art.facts('Body Of Lies', long_film), Facts(movie=True, year=2008, backdrop=True))
+        self.tmdb.details['movie/12113'] = MOVIE_DETAILS
+        await self.art.details('Body Of Lies', long_film)
+        self.assertEqual(self.art.facts('body of lies!', long_film),
+                         Facts(movie=True, year=2008, genres=('Thriller', 'Drama'), overview='A CIA agent.',
+                               backdrop=True))
+        reloaded = self.tmdb.artwork(self.path, clock=self.clock)
+        self.assertEqual(reloaded.facts('Body Of Lies', long_film).genres, ('Thriller', 'Drama'), 'kept on disk')
+        self.assertIsNone(self.art.facts('Body Of Lies', short), 'too short for the movie it matched')
+        self.assertIsNone(self.art.facts('Body Of Lies', Hint('Drama', True, 130)), 'an episode is not a movie')
+        self.assertIsNone(self.art.facts('Body Of Lies', Hint('News', False, 130)))
+
+    async def test_facts_of_a_show_and_of_corrections(self):
+        self.tmdb.results['Bluey'] = [result('tv', 82728, 'Bluey', backdrop=None)]
+        self.tmdb.details['tv/82728'] = SHOW_DETAILS
+        await self.art.details('Bluey', Hint(episodic=True))
+        episode = Hint('Children', True, 10)
+        self.assertEqual(self.art.facts('Bluey', episode),
+                         Facts(genres=('Animation', 'Kids'), overview='A blue heeler puppy.'))
+        self.tmdb.details['movie/5'] = {**MOVIE_DETAILS, 'id': 5}
+        await self.art.set_match('Bluey', 'movie/5')
+        self.assertIsNone(self.art.facts('Bluey', episode), 'numbered: not a movie, even when chosen')
+        short = self.art.facts('Bluey', Hint('Children', False, 10))
+        self.assertEqual((short.movie, short.genres), (True, ()), 'the user chose a movie: details not fetched yet')
+        await self.art.details('Bluey')
+        self.assertEqual(self.art.facts('Bluey', Hint('Children', False, 10)).genres, ('Thriller', 'Drama'))
+        self.art.set_none('Bluey')
+        self.assertIsNone(self.art.facts('Bluey', episode))
+        self.art.set_none('10 News')
+        await self.art.set_match('10 News', 'tv/82728')
+        self.assertIsNotNone(self.art.facts('10 News', Hint('News', False, 30)), 'a chosen match counts for news')
+
+    async def test_prepare_looks_up_matches_and_details(self):
+        self.tmdb.results['Bluey'] = [result('tv', 82728, 'Bluey')]
+        self.tmdb.details['tv/82728'] = SHOW_DETAILS
+        await self.art.prepare({'Bluey': Hint(episodic=True), '10 News': Hint('News'), 'Unknown': Hint()})
+        self.assertEqual(self.tmdb.searches, ['Bluey', 'Unknown'])
+        self.assertEqual(self.art.facts('Bluey', Hint(episodic=True)).genres, ('Animation', 'Kids'))
+        calls = len(self.tmdb.auth)
+        await self.art.prepare({'Bluey': Hint(episodic=True)})
+        self.assertEqual(len(self.tmdb.auth), calls, 'kept: nothing asked again')
+
     async def test_not_open(self):
         art = self.tmdb.artwork(Path(self.folder.name) / 'closed')
         with self.assertLogs('fetchtv_pvr.artwork', 'INFO'):
@@ -427,8 +494,8 @@ class ArtworkWebTests(AioHTTPTestCase):
         from fetchtv_pvr.ids import IdMap
         from fetchtv_pvr.nextpvr import NextPvr, Sessions
         self.sessions = Sessions('1234')
-        api = NextPvr(settings, fetch, StubLive(), [lineup_channel()], ids=IdMap(None), sessions=self.sessions)
-        return create_app(settings, fetch, StubLive(), [lineup_channel()], api, self.art)
+        self.api = NextPvr(settings, fetch, StubLive(), [lineup_channel()], ids=IdMap(None), sessions=self.sessions)
+        return create_app(settings, fetch, StubLive(), [lineup_channel()], self.api, self.art)
 
     async def asyncTearDown(self):
         await super().asyncTearDown()
@@ -483,6 +550,31 @@ class ArtworkWebTests(AioHTTPTestCase):
         base = str(self.client.make_url('')).rstrip('/')
         self.assertIn(f'<icon src="{base}/artwork/poster?title=Body+Of+Lies" />', body)
         self.assertEqual(body.count('/artwork/poster'), 1)  # not for the news
+
+    async def test_guide_and_listings_carry_what_tmdb_says(self):
+        self.tmdb.results['Body Of Lies'] = [result('movie', 12113, 'Body of Lies', year='2008')]
+        self.tmdb.details['movie/12113'] = MOVIE_DETAILS
+        await self.art.prepare({'Body Of Lies': Hint('Drama', False, 600)})
+        body = await (await self.client.get('/guide.xml')).text()
+        base = str(self.client.make_url('')).rstrip('/')
+        self.assertIn('<date>2008</date>', body)
+        self.assertIn('<category lang="en">Drama</category>\n  <category lang="en">Movie</category>\n'
+                      '  <category lang="en">Thriller</category>\n', body)
+        self.assertEqual(body.count('<category lang="en">Drama</category>'), 1)
+        self.assertIn(f'<image type="backdrop" orient="L">{base}/artwork/landscape?title=Body+Of+Lies</image>', body)
+        self.assertNotIn('<desc lang="en">A CIA agent.</desc>', body)  # the guide's own synopsis is kept
+        self.assertEqual(body.count('<image '), 1)  # not for the news
+
+        from fetchtv_pvr.nextpvr import md5_hex
+        sid, salt = self.sessions.initiate('jellyfin', '127.0.0.1')
+        self.sessions.login(sid, md5_hex(f':{md5_hex("1234")}:{salt}'), '127.0.0.1')
+        await self.client.get('/service', params={'method': 'channel.list', 'sid': sid})
+        with patch.object(self.api, 'recordings', return_value=[]):  # the stub box has none
+            response = await self.client.get('/service', params={'method': 'channel.listings', 'channel_id': '1',
+                                                                 'sid': sid})
+        listing = (await response.json())['listings'][0]
+        self.assertEqual((listing['name'], listing['genres'], listing['year']),
+                         ('Body Of Lies', ['Drama', 'Movie', 'Thriller'], 2008))
 
     async def test_page_and_choices(self):
         self.tmdb.results['Body Of Lies'] = [result('tv', 1, 'Body Of Lies')]
@@ -548,6 +640,40 @@ class ArtworkWebTests(AioHTTPTestCase):
                                           headers={'Origin': 'http://elsewhere.example.lan'})
         self.assertEqual(response.status, 403)
         self.assertIsNone(self.art.entry('X'))
+
+
+class PrepareTests(AioHTTPTestCase):
+    async def get_application(self):
+        self.tmdb = FakeTmdb()
+        await self.tmdb.server.start_server()
+        self.tmdb.results['Body Of Lies'] = [result('movie', 12113, 'Body of Lies', year='2008')]
+        self.tmdb.details['movie/12113'] = MOVIE_DETAILS
+        self.folder = tempfile.TemporaryDirectory()
+        self.art = self.tmdb.artwork(Path(self.folder.name))
+        self.art.open()
+        fetch = StubFetch()
+        fetch.changed_at = 1
+        fetch.box.recordings = SimpleNamespace(active=[], items={})
+        fetch._guide = Guide(epg({'500001': [row(1, 'Body Of Lies', 0, 10 ** 13),
+                                             row(2, '10 News', 10 ** 13, 10 ** 13 + HOUR_MS, genre='News')]}))
+        settings = Settings.from_env({'ACTIVATION_CODE': 'c', 'PIN': 'p', 'TZ': 'UTC', 'TMDB_API_KEY': KEY,
+                                      'DATA_DIR': self.folder.name})
+        return create_app(settings, fetch, StubLive(), [lineup_channel()], None, self.art, prepare=True)
+
+    async def asyncTearDown(self):
+        await super().asyncTearDown()
+        await self.art.close()
+        await self.tmdb.server.close()
+        self.folder.cleanup()
+
+    async def test_the_guide_titles_are_looked_up_in_the_background(self):
+        for _ in range(200):
+            if self.art.facts('Body Of Lies', Hint('Drama', False, 600)) is not None and len(self.tmdb.auth) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(self.tmdb.searches, ['Body Of Lies'], 'not the news')
+        body = await (await self.client.get('/guide.xml')).text()
+        self.assertIn('<category lang="en">Movie</category>', body)
 
 
 class NoArtworkTests(AioHTTPTestCase):

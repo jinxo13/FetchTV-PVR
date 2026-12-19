@@ -15,11 +15,12 @@ from zoneinfo import ZoneInfo
 from aiohttp import web
 
 from fetchtv_pvr import __version__, nextpvr as nextpvr_api
-from fetchtv_pvr.artwork import SKIP_GENRES, Artwork, ArtworkError, Hint, guide_hints, normalise, tmdb_link
+from fetchtv_pvr.artwork import (MOVIE_GENRE, SKIP_GENRES, Artwork, ArtworkError, Hint, guide_hints, normalise,
+                                 programme_hint, tmdb_link)
 from fetchtv_pvr.config import Settings
 from fetchtv_pvr.discovery import device_id, direct_url
 from fetchtv_pvr.fetch import BookingFailed, FetchError, FetchService, now_ms
-from fetchtv_pvr.guide import to_xmltv
+from fetchtv_pvr.guide import Extras, to_xmltv
 from fetchtv_pvr.lineup import LineupChannel
 from fetchtv_pvr.live import LiveError, LiveManager, TunersBusy
 
@@ -229,8 +230,11 @@ async def guide_xml(request: web.Request) -> web.Response:
     cache = request.app[GUIDE_CACHE].setdefault(url, {})
     if cache.get('source') is not guide.source or time.monotonic() - cache.get('made', 0) > GUIDE_CACHE_SECONDS:
         zone = ZoneInfo(request.app[SETTINGS].timezone)
-        icon = _programme_icon(url) if ARTWORK in request.app else None
-        body = await asyncio.to_thread(to_xmltv, request.app[LINEUP], guide, zone, now_ms() - GUIDE_HISTORY_MS, icon)
+        artwork = request.app.get(ARTWORK)
+        icon = _programme_icon(url) if artwork is not None else None
+        extras = _programme_extras(url, artwork) if artwork is not None else None
+        body = await asyncio.to_thread(to_xmltv, request.app[LINEUP], guide, zone, now_ms() - GUIDE_HISTORY_MS, icon,
+                                       extras)
         cache.update(source=guide.source, made=time.monotonic(), body=body)
     return web.Response(body=cache['body'], content_type='application/xml', charset='utf-8')
 
@@ -242,6 +246,58 @@ def _programme_icon(url: str):
             return None
         return f'{url}/artwork/poster?{urlencode({"title": programme.title})}'
     return icon
+
+
+def _programme_extras(url: str, artwork: Artwork):
+    """What the saved TMDB match and details add to a guide programme (nothing is looked up here)"""
+    def extras(programme) -> Extras | None:
+        hint = programme_hint(programme.genre, programme.series_no, programme.episode_no, programme.start,
+                              programme.end)
+        facts = artwork.facts(programme.title, hint) if programme.title else None
+        if facts is None:
+            return None
+        backdrop = f'{url}/artwork/landscape?{urlencode({"title": programme.title})}' if facts.backdrop else None
+        return Extras(genres=((MOVIE_GENRE,) if facts.movie else ()) + facts.genres, year=facts.year,
+                      overview=facts.overview, backdrop=backdrop)
+    return extras
+
+
+def _titles(app: web.Application, guide) -> dict[str, Hint]:
+    """Each title in the guide and the recordings (as first written) with what they say about it"""
+    hints = _hints(app)
+    titles: dict[str, tuple[str, Hint]] = {}
+    recordings = list(app[FETCH].box.recordings.items.values())
+    for title in [p.title for p in guide.all()] + [r.name for r in recordings]:
+        key = normalise(title or '')
+        if key in hints:
+            titles.setdefault(key, (title, hints[key]))
+    return dict(titles.values())
+
+
+async def prepare_artwork(app: web.Application, every_seconds: float = 60) -> None:
+    """Keep the TMDB matches and details of the guide's and the recordings' titles ready for the guide and the
+    NextPVR listings (which only use what is kept), and rebuild the guide once more is known"""
+    artwork, fetch = app[ARTWORK], app[FETCH]
+    done = None
+    while True:
+        guide = fetch.guide()
+        stamp = (id(guide.source) if guide is not None else None, fetch.changed_at)
+        if guide is not None and stamp != done:
+            try:
+                await artwork.prepare(_titles(app, guide))
+            except OSError as error:  # the artwork folder could not be written: try again later
+                logger.warning('Could not keep TMDB details: %s', error)
+            else:
+                done = stamp
+            app[GUIDE_CACHE].clear()
+        await asyncio.sleep(every_seconds)
+
+
+async def _preparing_artwork(app: web.Application):
+    task = asyncio.create_task(prepare_artwork(app))
+    yield
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 # ---- artwork ----
@@ -499,8 +555,10 @@ async def security_headers(request: web.Request, handler):
 
 
 def create_app(settings: Settings, fetch: FetchService, live: LiveManager, channels: list[LineupChannel],
-               nextpvr: nextpvr_api.NextPvr | None = None, artwork: Artwork | None = None) -> web.Application:
-    """The web server, with the HDHomeRun front end if settings.hdhomerun, and NextPVR's if nextpvr is given"""
+               nextpvr: nextpvr_api.NextPvr | None = None, artwork: Artwork | None = None,
+               prepare: bool = False) -> web.Application:
+    """The web server, with the HDHomeRun front end if settings.hdhomerun, and NextPVR's if nextpvr is given.
+    With artwork and prepare, the guide's titles are looked up on TMDB in the background while it runs."""
     app = web.Application(middlewares=[security_headers])
     app[SETTINGS] = settings
     app[FETCH] = fetch
@@ -523,6 +581,8 @@ def create_app(settings: Settings, fetch: FetchService, live: LiveManager, chann
             web.get('/artwork/{kind:poster|landscape}', artwork_image),
             web.get('/artwork/details', artwork_details),
         ])
+        if prepare:
+            app.cleanup_ctx.append(_preparing_artwork)
     if settings.hdhomerun:
         _add_hdhomerun(app)
     if nextpvr is not None:

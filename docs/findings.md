@@ -159,6 +159,20 @@ Live TV = record the programme on now and stream the growing file:
   spelling and naming differences (British spellings, a leading "The", "Name's Show" prefixes, run-together words)
   that the looser second comparison now covers. Some spin-offs have no TMDB entry of their own (a season of the
   parent show): those need a correction.
+- **What Jellyfin reads about a programme** (from the sources of its NextPVR plugin and XMLTV reader, checked
+  19 Dec 2026). Both set movie, kids, news and sport from genres matched exactly (case aside) against lists in their
+  settings: the plugin's defaults are Movie/Film, Kids/Children, News, and Sports with some sport names; for XMLTV the
+  lists are per guide provider. The plugin marks every listing a series unless it is a movie. It reads `year`
+  (production year), `original` (original air date), `significance` (containing "Premiere" or "Live"), `firstrun`
+  (repeat) and `deferredartwork` (backdrop) from a listing, and `genres`, `year` and `original` from a recording; it
+  has no field for a star rating, and makes its picture addresses itself. The XMLTV reader takes `<date>` (four to 14
+  digits, so `2008` works and `2008-10-10` does not) as the production year, every `<category>` in the preferred
+  language (or all, if none is in it), `<image type="backdrop|still">` for the backdrop and thumbnail, and
+  `<icon src>` for the picture. It never gives a community rating: it parses the part of a `<star-rating>` value
+  from the `/` on ("/10"), which fails. The server now adds, from what TMDB has kept: "Movie" and the year for a
+  programme matching a TMDB movie (no season or episode numbers and at least 75 minutes, or a match chosen by the
+  user), TMDB's genres, TMDB's overview where Fetch has no description, and in XMLTV a backdrop. Possible later:
+  TMDB's episode details (air date, still) for `original`, a thumbnail and a better repeat flag.
 - ~~No channel numbers~~ (corrected 17 Dec 2026): each `dvbChannels` entry in the box's `I_AM_ALIVE` data has
   `number` (the channel number the box shows, which is not always the broadcast channel number) and
   `source.dvb.triplet` = `original_network_id:transport_stream_id:service_id`.
