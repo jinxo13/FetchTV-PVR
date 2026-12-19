@@ -45,7 +45,7 @@ each media server: adding both to one Jellyfin shows every channel twice. Plex o
 
 1. Put your Fetch activation code and PIN in `.env` (see `.env.example`).
 2. Choose your channels: run the channel scan (see [Channels](#channels)), or write `data/channels.json`.
-3. Start it with Docker Compose (the build fetches [pyfetchtv](https://github.com/jinxo13/pyfetchtv) v0.7.0 from
+3. Start it with Docker Compose (the build fetches [pyfetchtv](https://github.com/jinxo13/pyfetchtv) v0.7.1 from
    GitHub):
 
    ```sh
