@@ -470,7 +470,11 @@ async def recording_delete(api: NextPvr, _request, query) -> web.Response:
     recording = api.find_recording(query.get('recording_id'))
     if recording is None:
         return fail('Unknown recording')
-    if not await api.fetch.remove_for_user(recording.id):
+    try:
+        removed = await api.fetch.remove_for_user(recording.id)
+    except FetchError as error:  # NotSent
+        return fail(str(error))
+    if not removed:
         return fail('The recording could not be removed')
     return ok()
 
@@ -503,7 +507,11 @@ async def recurring_delete(api: NextPvr, _request, query) -> web.Response:
     series_link = api.ids.key('recurring', query.get('recurring_id'))
     if series_link is None or not api.fetch.has_series(series_link):
         return fail('Unknown series')
-    if not await api.fetch.cancel_series(series_link, api.series_program_id(series_link)):
+    try:
+        confirmed = await api.fetch.cancel_series(series_link, api.series_program_id(series_link))
+    except FetchError as error:  # NotSent
+        return fail(str(error))
+    if not confirmed:
         return fail('The box did not confirm cancelling the series')
     return ok()
 

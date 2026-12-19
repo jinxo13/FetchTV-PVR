@@ -33,6 +33,7 @@ LISTED_POLL = 0.1
 SERIES_TIMEOUT = 10.0
 STOP_TIMEOUT = 5.0
 DELETE_TIMEOUT = 5.0  # how long release waits for the box to confirm a delete
+LOST_DELETE_SECONDS = 30.0  # a user's delete the box still ignores this long after it was sent was lost
 DEFAULT_LEAD_MINUTES = 3
 DEFAULT_LAG_MINUTES = 5
 BOX_TIMEOUT = 30.0
@@ -49,6 +50,11 @@ class BookingFailed(FetchError):
 
 class BookingUnconfirmed(BookingFailed):
     """The box did not answer a booking in time: it may still take it later (or the message was lost)"""
+
+
+class NotSent(FetchError):
+    """A command was not sent: the connection to Fetch was down (it reconnects by itself, usually within seconds),
+    and pyfetchtv does not send it later"""
 
 
 @dataclass(frozen=True)
@@ -100,6 +106,7 @@ class FetchService:
         self._guide: Guide | None = None
         self._kept: set[int] = set()  # recordings the user asked for: release() never removes them
         self.deleted: set[int] = set()  # recordings deleted from here, until the box drops them
+        self._deleted_at: dict[int, float] = {}  # when each was sent (monotonic)
         self._active: list[int] | None = None  # the box's running recordings, as last logged
         self._confirmed_deleted: set[int] = set()  # recordings the box said it deleted (pyfetchtv does not mark them)
         self._started: set[int] = set()  # recordings the box said it started
@@ -151,14 +158,9 @@ class FetchService:
 
     @property
     def box(self) -> FetchTvBox:
-        """The box, as pyfetchtv has it now: it makes a new copy each time the box sends its whole state (on every
-        reconnect), and only that copy follows the box's messages"""
+        """The box: pyfetchtv keeps the same object, updating it in place when the box resends its whole state"""
         if self._box is None:
             raise FetchError('Not connected')
-        current = self._client.get_box(self._box.terminal_id) if self._client is not None else None
-        if current is not None and current is not self._box:
-            logger.info('The box sent its whole state again: using it')
-            self._box = current
         return self._box
 
     @property
@@ -197,6 +199,8 @@ class FetchService:
             self._confirmed_deleted.update(ids)
         if message.group == MessageType.RECORDING and isinstance(message.message, dict):
             self._recording_event(message.command, message.message)
+        if message.command == MessageTypeIn.BOX_FOUND:
+            self._check_deletes()
         self._log_active()
         for waiter in self._waiters:  # set_result only schedules callbacks: the list does not change here
             if not waiter.future.done() and waiter.predicate(message):
@@ -215,6 +219,21 @@ class FetchService:
             self._never_started.add(recording_id)
         if command in STOPPED:
             self.stopped_event(recording_id).set()
+
+    def _check_deletes(self) -> None:
+        """After the box resends its whole state: forget deletes of recordings it no longer lists, and show again
+        those it still lists, not as waiting to be deleted, well after the delete was sent. That delete was lost
+        (a connection can fail unnoticed), and the user can now try again."""
+        items = self.box.recordings.items
+        lost = {i for i in self.deleted if i in items and not items[i].pending_delete
+                and time.monotonic() - self._deleted_at.get(i, 0.0) >= LOST_DELETE_SECONDS}
+        if lost:
+            logger.warning('The box never got the delete of recordings %s: showing them again', sorted(lost))
+        for recording_id in [i for i in self.deleted if i in lost or i not in items]:
+            self.deleted.discard(recording_id)
+            self._deleted_at.pop(recording_id, None)
+        if lost:
+            self.changed_at = int(time.time())
 
     def _log_active(self) -> None:
         """Log the box's list of running recordings whenever it changes (each takes a tuner's multiplex)"""
@@ -269,6 +288,20 @@ class FetchService:
                 return recording.id
         return None
 
+    async def _send(self, what: str, command: Callable[..., bool], *args) -> None:
+        """Send a command to the box (on a thread); NotSent if it could not be sent"""
+        if not await asyncio.to_thread(command, *args):
+            raise NotSent(f'Could not {what}: the connection to Fetch is down. Try again in a moment.')
+
+    async def _send_awaited(self, waiter: _Waiter, what: str, command: Callable[..., bool], *args) -> None:
+        """_send for a command whose reply the waiter looks out for: a command not sent drops the waiter (_wait
+        drops it otherwise)"""
+        try:
+            await self._send(what, command, *args)
+        except NotSent:
+            self._waiters.remove(waiter)
+            raise
+
     # ---- recordings ----
     async def _recording_url(self, recording_id: int) -> str | None:
         """The address of a recording's file, once the box lists it: a booking's confirmation can come just before
@@ -316,7 +349,7 @@ class FetchService:
             logger.info('Asking the box to record %s on %s (programme %s)', programme.title, channel.name, program_id)
             params = RecordProgramParameters(channel.channel_id, programme.epg_program_id, programme.program_id,
                                              lead_minutes, lag_minutes)
-            await asyncio.to_thread(self.box.record_program, params)
+            await self._send_awaited(waiter, f'record {programme.title}', self.box.record_program, params)
             reply = await self._wait(waiter, BOOK_TIMEOUT)
             if reply is not None and reply.command == MessageTypeIn.RECORD_PROGRAM_FAILURE:
                 raise BookingFailed(f'The box refused to record {programme.title} on {channel.name} '
@@ -343,21 +376,14 @@ class FetchService:
         """Cancel and delete recordings this service made. Returns those the box has not confirmed deleting: a
         message sent while the connection is down is lost without an error, so they must be released again."""
         owned = [b for b in bookings if b.owned and b.recording_id not in self._kept and not self.gone(b.recording_id)]
-        for booking in owned:
-            if not self.stopped_event(booking.recording_id).is_set():
-                logger.info('Cancelling recording %s (programme %s)', booking.recording_id, booking.program_id)
-                await asyncio.to_thread(self.box.cancel_recording, booking.program_id)
-        for booking in owned:
-            try:
-                await asyncio.wait_for(self.stopped_event(booking.recording_id).wait(), STOP_TIMEOUT)
-            except TimeoutError:
-                logger.info('The box did not report recording %s stopping within %.0f s', booking.recording_id,
-                            STOP_TIMEOUT)
+        if not await self._stop_all(owned):
+            return self._not_sent(owned)
         if owned:
             to_delete = [b.recording_id for b in owned]
             logger.info('Deleting recordings %s', to_delete)
+            if not await asyncio.to_thread(self.box.delete_recordings, to_delete):
+                return self._not_sent(owned)
             self._delete_sent.update(to_delete)
-            await asyncio.to_thread(self.box.delete_recordings, to_delete)
         left = await self._wait_until_gone(owned)
         done = [b.recording_id for b in owned if b not in left]
         if done:
@@ -368,6 +394,28 @@ class FetchService:
         for recording_id in done:
             self._stopped.pop(recording_id, None)
         return left
+
+    async def _stop_all(self, bookings: list[Booking]) -> bool:
+        """Cancel the recordings not yet stopped, and wait (briefly) for the box to say they stopped. False if a
+        cancel could not be sent."""
+        for booking in bookings:
+            if not self.stopped_event(booking.recording_id).is_set():
+                logger.info('Cancelling recording %s (programme %s)', booking.recording_id, booking.program_id)
+                if not await asyncio.to_thread(self.box.cancel_recording, booking.program_id):
+                    return False
+        for booking in bookings:
+            try:
+                await asyncio.wait_for(self.stopped_event(booking.recording_id).wait(), STOP_TIMEOUT)
+            except TimeoutError:
+                logger.info('The box did not report recording %s stopping within %.0f s', booking.recording_id,
+                            STOP_TIMEOUT)
+        return True
+
+    @staticmethod
+    def _not_sent(bookings: list[Booking]) -> list[Booking]:
+        logger.warning('Could not release recordings %s: the connection to Fetch is down; trying again later',
+                       [b.recording_id for b in bookings])
+        return bookings
 
     async def _wait_until_gone(self, bookings: list[Booking]) -> list[Booking]:
         deadline = time.monotonic() + DELETE_TIMEOUT
@@ -397,7 +445,7 @@ class FetchService:
     async def _stop(self, recording) -> None:
         """Cancel a scheduled or running recording and wait (briefly) for the box to confirm"""
         stopped = self.stopped_event(recording.id)
-        await asyncio.to_thread(self.box.cancel_recording, str(recording.program_id))
+        await self._send(f'cancel {recording.name}', self.box.cancel_recording, str(recording.program_id))
         try:
             await asyncio.wait_for(stopped.wait(), STOP_TIMEOUT)
         except TimeoutError:
@@ -407,7 +455,8 @@ class FetchService:
     async def remove_for_user(self, recording_id: int) -> bool:
         """
         The user's explicit delete: cancel a scheduled recording, or stop and delete a running or finished one.
-        This may remove any recording on the box, including ones the user made on the box itself.
+        This may remove any recording on the box, including ones the user made on the box itself. NotSent if the
+        connection to Fetch is down; it is then still shown, and can be tried again.
         """
         recordings = self.box.recordings
         recording = recordings.future.get(recording_id) or recordings.items.get(recording_id)
@@ -419,8 +468,9 @@ class FetchService:
             await self._stop(recording)
         if not scheduled:
             logger.info('Deleting recording %s (%s) at the user\'s request', recording_id, recording.name)
-            await asyncio.to_thread(self.box.delete_recordings, [recording_id])
+            await self._send(f'delete {recording.name}', self.box.delete_recordings, [recording_id])
             self.deleted.add(recording_id)
+            self._deleted_at[recording_id] = time.monotonic()
         self._kept.discard(recording_id)
         self.changed_at = int(time.time())
         return True
@@ -445,7 +495,7 @@ class FetchService:
         params = RecordSeriesParameters(series_link, channel.channel_id, programme.epg_program_id,
                                         programme.program_id, lead_minutes, lag_minutes, keep_episodes)
         logger.info('Recording the series %s on %s at the user\'s request', programme.title, channel.name)
-        await asyncio.to_thread(self.box.record_series, params)
+        await self._send_awaited(waiter, f'record the series {programme.title}', self.box.record_series, params)
         confirmed = await self._wait(waiter, SERIES_TIMEOUT) is not None
         await asyncio.to_thread(self.box.refresh_future_recordings, BOOK_TIMEOUT)
         self.changed_at = int(time.time())
@@ -457,7 +507,7 @@ class FetchService:
             return False
         waiter = self._series_waiter(series_link, present=False)
         logger.info('Cancelling the series %s at the user\'s request', series_link)
-        await asyncio.to_thread(self.box.cancel_series, program_id, series_link)
+        await self._send_awaited(waiter, 'cancel the series', self.box.cancel_series, program_id, series_link)
         confirmed = await self._wait(waiter, SERIES_TIMEOUT) is not None
         await asyncio.to_thread(self.box.refresh_future_recordings, BOOK_TIMEOUT)
         self.changed_at = int(time.time())

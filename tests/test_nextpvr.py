@@ -441,6 +441,14 @@ class ApiTests(AioHTTPTestCase):
             answer = await self.call('recording.delete', recording_id=self.api.ids.number('recording', 101))
         self.assertEqual(answer['msg'], 'The recording could not be removed')
 
+    async def test_a_delete_not_sent_is_reported_and_the_recording_stays(self):
+        self.add(101, 1, future=False)
+        await self.call('recording.list')
+        self.box_fake.connected = False
+        answer = await self.call('recording.delete', recording_id=self.api.ids.number('recording', 101))
+        self.assertIn('the connection to Fetch is down', answer['msg'])
+        self.assertEqual(len((await self.call('recording.list'))['recordings']), 1)
+
     # ---- series ----
     async def test_series(self):
         await self.call('channel.list')
@@ -483,6 +491,17 @@ class ApiTests(AioHTTPTestCase):
         with patch.object(fetch, 'SERIES_TIMEOUT', 0.05):
             answer = await self.call('recording.recurring.delete', recurring_id=number)
         self.assertEqual(answer['msg'], 'The box did not confirm cancelling the series')
+
+    async def test_series_changes_not_sent_are_reported(self):
+        await self.call('channel.list')
+        later = await self.event_id('Later')  # of the series S9
+        self.box_fake.connected = False
+        answer = await self.call('recording.recurring.save', event_id=later, recurring_type=2)
+        self.assertIn('Could not record the series', answer['msg'])
+        self.box_fake.recordings.series.append(series_tag('S9'))
+        answer = await self.call('recording.recurring.delete', recurring_id=self.api.ids.number('recurring', 'S9'))
+        self.assertIn('Could not cancel the series', answer['msg'])
+        self.assertEqual(self.service._waiters, [])
 
     async def test_a_series_is_cancelled_with_one_of_its_programmes(self):
         self.box_fake.recordings.series.append(series_tag('S9'))
