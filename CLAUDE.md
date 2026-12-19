@@ -22,7 +22,8 @@ which is git-ignored; read it too if it exists.
   - `playback.py`: reading the box's files exactly (null packets, packet-aligned ranges) and the recording proxy.
   - `artwork.py`: show and movie pictures and details from TMDB, matched by title, kept in `data/artwork/`, user
     corrections; `facts` gives the guide and the NextPVR API what is kept (movie, year, genres, overview).
-  - `guide.py` (guide index + XMLTV), `lineup.py` (channels.json / automatic), `web.py` (HTTP), `config.py`.
+  - `guide.py` (guide index + XMLTV), `lineup.py` (channels.json / automatic), `web.py` (HTTP), `config.py`,
+    `logview.py` (the `/logs` page: reads the log file and sorts entries into kinds of event).
 - `tests/`: offline unittest suite (fakes of pyfetchtv and of the box's DLNA server).
 - `tools/sonar_scan.sh`, `tools/sonar_issues.py`: SonarQube scan and report.
 - `data/` (git-ignored): `channels.json`, `state.json`, `nextpvr-ids.json`, `nextpvr-sessions.json`, `logs/`, `artwork/`

@@ -160,6 +160,7 @@ class WebTests(AioHTTPTestCase):
         self.assertIn('Lounge &lt;1&gt;', page)
         self.assertIn('Seven &amp; Co', page)
         self.assertIn('<a href="/play/7.1.m3u"', page)
+        self.assertRegex(page, r'<h1>[^<]* <small class="version">FetchTV-PVR v\d+\.\d+\.\d+</small></h1>')
         self.assertIn('<a href="/playlist.m3u">', page)
         self.assertIn("default-src 'none'", response.headers['Content-Security-Policy'])
         self.assertEqual(response.headers['X-Frame-Options'], 'DENY')

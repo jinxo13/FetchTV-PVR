@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from aiohttp import web
 
-from fetchtv_pvr import __version__, nextpvr as nextpvr_api
+from fetchtv_pvr import __version__, logview, nextpvr as nextpvr_api
 from fetchtv_pvr.artwork import (MOVIE_GENRE, SKIP_GENRES, Artwork, ArtworkError, Hint, guide_hints, normalise,
                                  programme_hint, tmdb_link)
 from fetchtv_pvr.config import Settings
@@ -523,9 +523,9 @@ async def index(request: web.Request) -> web.Response:
 <html lang="en"><head><meta charset="utf-8"><title>{html.escape(request.app[SETTINGS].friendly_name)}</title>
 <style>body{{font-family:system-ui,sans-serif;margin:2rem;max-width:60rem}}
 table{{border-collapse:collapse}}td,th{{padding:.2rem .8rem;border-bottom:1px solid #ddd;text-align:left}}
-code{{background:#f3f3f3;padding:0 .3rem}}</style>
+code{{background:#f3f3f3;padding:0 .3rem}}.version{{font-size:.5em;font-weight:normal;color:#666}}</style>
 </head><body>
-<h1>{html.escape(request.app[SETTINGS].friendly_name)}</h1>
+<h1>{html.escape(request.app[SETTINGS].friendly_name)} <small class="version">FetchTV-PVR v{__version__}</small></h1>
 <p>Box <b>{html.escape(str(box['label']))}</b>: {'connected' if status['connected'] else 'not connected'},
 {box['active_recordings']} recording now, {html.escape(str(box['free_space_gb']))} GB free.
 Guide: {status['guide_programmes']} programmes.</p>
@@ -537,9 +537,79 @@ Guide: {status['guide_programmes']} programmes.</p>
 {playlist}
 <table><tr><th>No.</th><th>Name</th><th>Fetch id</th><th></th></tr>{channel_rows}</table>
 {artwork}
-<p><small>FetchTV-PVR {__version__}. Not affiliated with Fetch TV.{notice}</small></p>
+<h2>Log</h2><p><a href="/logs">See the log</a>: errors, warnings and each kind of event.</p>
+<p><small>Not affiliated with Fetch TV.{notice}</small></p>
 </body></html>"""
     return web.Response(text=page, content_type=HTML_CONTENT_TYPE)
+
+
+LOG_LIMITS = (100, 500, 2000)
+LOG_LEVEL_CHOICES = (('DEBUG', 'Everything'), ('INFO', 'Info, warnings and errors'), ('WARNING', 'Warnings and errors'),
+                     ('ERROR', 'Errors only'))
+LOG_STYLE = """<style>body{font-family:system-ui,sans-serif;margin:2rem}
+table{border-collapse:collapse;width:100%}td,th{padding:.2rem .6rem;border-bottom:1px solid #ddd;text-align:left;
+vertical-align:top}td.m{white-space:pre-wrap;font-family:ui-monospace,monospace;font-size:.85rem;word-break:break-word}
+td.t{white-space:nowrap}tr.WARNING{background:#fff6dd}tr.ERROR,tr.CRITICAL{background:#fde4e4}
+form{display:flex;gap:.6rem;flex-wrap:wrap;align-items:end;margin:1rem 0}label{display:flex;flex-direction:column;
+font-size:.85rem}.counts a{margin-right:1rem}</style>"""
+
+
+def _options(choices, current: str) -> str:
+    return ''.join(f'<option value="{html.escape(str(value))}"{" selected" if str(value) == current else ""}>'
+                   f'{html.escape(str(label))}</option>' for value, label in choices)
+
+
+def _log_counts(found: list[logview.Entry]) -> str:
+    errors = sum(entry.at_least('ERROR') for entry in found)
+    warnings = sum(entry.level == 'WARNING' for entry in found)
+    kinds = {kind: sum(entry.kind == kind for entry in found) for kind in logview.KINDS}
+    links = [f'<a href="/logs?level=ERROR">{errors} errors</a>',
+             f'<a href="/logs?level=WARNING">{warnings} warnings</a>']
+    links += [f'<a href="/logs?kind={kind}">{html.escape(logview.KINDS[kind])}: {count}</a>'
+              for kind, count in kinds.items() if count]
+    return f'<p class="counts">{"".join(links)}</p>'
+
+
+def _log_rows(shown: list[logview.Entry]) -> str:
+    return ''.join(
+        f'<tr class="{entry.level}"><td class="t">{html.escape(entry.time)}</td><td>{entry.level}</td>'
+        f'<td>{html.escape(logview.KINDS[entry.kind])}</td>'
+        f'<td class="m" title="{html.escape(entry.logger)}">{html.escape(entry.message)}</td></tr>'
+        for entry in shown)
+
+
+async def logs_page(request: web.Request) -> web.Response:
+    """The end of the log file, newest first, chosen by level, kind of event and text"""
+    query = request.query
+    level = query.get('level', 'INFO')
+    level = level if level in logview.LEVELS else 'INFO'
+    kind = query.get('kind', '')
+    kind = kind if kind in logview.KINDS else ''
+    text = query.get('q', '')[:200]
+    limit = int(query['limit']) if query.get('limit', '').isdigit() and int(query['limit']) in LOG_LIMITS else 500
+    path = request.app[SETTINGS].log_file
+    found = await asyncio.to_thread(logview.entries, path)
+    shown = logview.chosen(found, level, kind, text, limit)
+    name = html.escape(request.app[SETTINGS].friendly_name)
+    rows = _log_rows(shown) or '<tr><td colspan="4">Nothing matches.</td></tr>'
+    page = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Log: {name}</title>{LOG_STYLE}</head><body>
+<h1>Log</h1>
+<p><a href="/">Back to {name}</a>. The newest {len(found)} entries of {html.escape(str(path.name))}
+(debug entries only appear with <code>LOG_LEVEL=DEBUG</code>).</p>
+{_log_counts(found)}
+<form method="get" action="/logs">
+<label>Level<select name="level">{_options(LOG_LEVEL_CHOICES, level)}</select></label>
+<label>Kind<select name="kind">{_options((('', 'Every kind'), *logview.KINDS.items()), kind)}</select></label>
+<label>Containing<input name="q" value="{html.escape(text)}" size="24"></label>
+<label>Show<select name="limit">{_options(((n, f'{n} newest') for n in LOG_LIMITS), str(limit))}</select></label>
+<button type="submit">Show</button> <a href="/logs">Clear</a>
+</form>
+<table><tr><th>Time</th><th>Level</th><th>Kind</th><th>Message</th></tr>{rows}</table>
+</body></html>"""
+    response = web.Response(text=page, content_type=HTML_CONTENT_TYPE)
+    response.headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
+    return response
 
 
 def _play_links(channel: LineupChannel) -> str:
@@ -587,6 +657,7 @@ def create_app(settings: Settings, fetch: FetchService, live: LiveManager, chann
         web.get('/', index),
         web.get('/status.json', status_json),
         web.get('/health', health),
+        web.get('/logs', logs_page),
     ])
     if artwork is not None:
         app[ARTWORK] = artwork
