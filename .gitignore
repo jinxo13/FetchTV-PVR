@@ -13,6 +13,6 @@ build/
 dist/
 # Local notes (box address, region, channel ids): never pushed
 docs/local/
-# tools/probe.py output: holds the box terminal id (MAC address) and IP
+# output of the feasibility probe (kept outside this repository): holds the box terminal id (MAC address) and IP
 probe_state.json
 probe_report.json
