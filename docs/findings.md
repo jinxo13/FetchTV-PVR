@@ -147,6 +147,13 @@ Live TV = record the programme on now and stream the growing file:
 
 - Login about 0.13 s, box found about 1.1 s, ping round trip about 0.04 s.
 - Book a future programme: `RECORD_PROGRAM_SUCCESS` about 1.4 s. Cancel: `RECORD_PROGRAM_CANCEL` about 0.7 s.
+- pyfetchtv makes a **new box object** each time the box sends its whole state (`I_AM_ALIVE`), and since 0.7.4 it
+  asks for that after every websocket reconnect; only the new copy follows the box's messages. A service that keeps
+  the first copy sees no new recordings after a reconnect (seen 20 Dec 2026): live TV's booking was confirmed, but
+  the recording was missing from `recordings.items`, so its DLNA address was unknown (`KeyError`) and the recording
+  was left on the box untracked. Later tries waited on the old copy and timed out. The service now asks pyfetchtv
+  for the current copy (`get_box`) each time, waits up to 10 s for a confirmed recording to be listed, and counts
+  one never listed as unconfirmed, which is removed once the box lists it.
 - Series add and cancel: confirmed by **`SERIES_TAG_LIST`** (about 1.2 s), not `SERIES_ADDED`/`SERIES_CANCELLED`.
   pyfetchtv's cached scheduled list goes stale, so re-request it after changes.
 - `SERIES_TAG_LIST` (confirmed live 17 Dec 2026): `message.data` is a plain list of series tags with keys

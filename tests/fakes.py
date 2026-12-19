@@ -179,6 +179,15 @@ class FakeClient:
     def get_boxes(self):
         return dict(self._boxes) if self.login_ok else {}
 
+    def get_box(self, terminal_id):
+        return self._boxes.get(terminal_id) if self.login_ok else None
+
+    def replace_box(self):
+        """Like pyfetchtv when the box sends its whole state (I_AM_ALIVE, on every reconnect): a new copy"""
+        self.box = FakeBox(self.publish)
+        self._boxes = {terminal_id: self.box for terminal_id in self._boxes}
+        return self.box
+
     def close(self):
         self.closed = True
 

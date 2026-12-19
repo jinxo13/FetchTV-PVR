@@ -28,6 +28,8 @@ BOOKED = (MessageTypeIn.RECORD_PROGRAM_SUCCESS, MessageTypeIn.RECORD_PROGRAM_STA
 STOPPED = (MessageTypeIn.RECORD_PROGRAM_STOP, MessageTypeIn.RECORD_PROGRAM_CANCEL)
 CHANGES = (MessageType.RECORDING, MessageType.SERIES)  # message groups that change the recordings or series
 BOOK_TIMEOUT = 10.0
+LISTED_TIMEOUT = 10.0  # the box confirms a booking a moment before its recording list has it
+LISTED_POLL = 0.1
 SERIES_TIMEOUT = 10.0
 STOP_TIMEOUT = 5.0
 DELETE_TIMEOUT = 5.0  # how long release waits for the box to confirm a delete
@@ -149,8 +151,14 @@ class FetchService:
 
     @property
     def box(self) -> FetchTvBox:
+        """The box, as pyfetchtv has it now: it makes a new copy each time the box sends its whole state (on every
+        reconnect), and only that copy follows the box's messages"""
         if self._box is None:
             raise FetchError('Not connected')
+        current = self._client.get_box(self._box.terminal_id) if self._client is not None else None
+        if current is not None and current is not self._box:
+            logger.info('The box sent its whole state again: using it')
+            self._box = current
         return self._box
 
     @property
@@ -212,7 +220,7 @@ class FetchService:
         """Log the box's list of running recordings whenever it changes (each takes a tuner's multiplex)"""
         if self._box is None:
             return
-        active = sorted(int(i) for i in self._box.recordings.active)
+        active = sorted(int(i) for i in self.box.recordings.active)
         if active != self._active:
             self._active = active
             logger.info('Box is recording %s', active or 'nothing')
@@ -262,8 +270,17 @@ class FetchService:
         return None
 
     # ---- recordings ----
-    def _recording_url(self, recording_id: int) -> str:
-        return self.box.recordings.items[recording_id].dlna_url + '.mpg'
+    async def _recording_url(self, recording_id: int) -> str | None:
+        """The address of a recording's file, once the box lists it: a booking's confirmation can come just before
+        the update that lists it. None if it is not listed within LISTED_TIMEOUT."""
+        deadline = time.monotonic() + LISTED_TIMEOUT
+        while True:
+            recording = self.box.recordings.items.get(recording_id)
+            if recording is not None:
+                return recording.dlna_url + '.mpg'
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(LISTED_POLL)
 
     def _existing(self, programme: Program) -> int | None:
         """A recording of the programme that the box already has (booked by the user, or still running)"""
@@ -282,7 +299,10 @@ class FetchService:
             existing = self._existing(programme)
             if existing is not None:
                 logger.info('Using the existing recording %s of %s', existing, programme.title)
-                return Booking(existing, str(programme.program_id), self._recording_url(existing), owned=False)
+                url = await self._recording_url(existing)
+                if url is None:  # not ours: never BookingUnconfirmed, whose late recording would be removed
+                    raise BookingFailed(f'The box has not listed its recording {existing} of {programme.title}')
+                return Booking(existing, str(programme.program_id), url, owned=False)
             program_id = str(programme.program_id)
 
             def answered(message: SubscriberMessage) -> bool:
@@ -311,9 +331,13 @@ class FetchService:
                 if recording_id is None:
                     raise BookingUnconfirmed(f'The box did not confirm recording {programme.title} '
                                              f'({time.monotonic() - asked:.1f} s)')
+            url = await self._recording_url(recording_id)
+            if url is None:  # LiveManager looks out for it, and removes it once the box lists it
+                raise BookingUnconfirmed(f'The box did not list recording {recording_id} of {programme.title} '
+                                         f'({time.monotonic() - asked:.1f} s)')
             logger.info('Recording %s on %s (recording %s, %.1f s)', programme.title, channel.name, recording_id,
                         time.monotonic() - asked)
-            return Booking(recording_id, program_id, self._recording_url(recording_id), owned=True)
+            return Booking(recording_id, program_id, url, owned=True)
 
     async def release(self, bookings: list[Booking]) -> list[Booking]:
         """Cancel and delete recordings this service made. Returns those the box has not confirmed deleting: a

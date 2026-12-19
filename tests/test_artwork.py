@@ -586,7 +586,8 @@ class ArtworkWebTests(AioHTTPTestCase):
         self.assertIn('data-title="Body Of Lies" data-tmdb="tv/1" data-chosen="">Search TMDB</button>', page)
         self.assertIn('<script src="/artwork/artwork.js" defer></script>', page)
         self.assertIn('not endorsed or certified by TMDB', page)
-        self.assertIn('see and correct the matches', await (await self.client.get('/')).text())
+        self.assertIn('<a href="/artwork" aria-current="page">Artwork</a>', page)
+        self.assertIn('<a href="/artwork">Artwork</a>', await (await self.client.get('/')).text())
         policy = response.headers['Content-Security-Policy']
         self.assertIn(f"img-src 'self' {self.art.images_origin};", policy)
         self.assertIn("script-src 'self'; connect-src 'self'", policy)

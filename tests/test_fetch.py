@@ -1,5 +1,6 @@
 import asyncio
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -43,6 +44,40 @@ class FetchServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(booking, Booking(1001, '5', 'http://box/web/1001.mpg', owned=True))
         params = self.box.booked[0]
         self.assertEqual((params.channel_id, params.program_id, params.epg_program_id), ('50000001', 5, 'e5'))
+
+    async def test_book_waits_for_the_box_to_list_the_recording(self):
+        def confirmed_first(params):  # like the box: the confirmation comes just before the update that lists it
+            threading.Timer(0.1, self.box.add_recording, args=(1001, params.program_id)).start()
+            return [message(MessageTypeIn.RECORD_PROGRAM_SUCCESS, id=1001, program_id=params.program_id)]
+        self.box.reply = confirmed_first
+        booking = await self.service.book(lineup_channel(), programme())
+        self.assertEqual(booking, Booking(1001, '5', 'http://box/web/1001.mpg', owned=True))
+
+    async def test_book_uses_the_box_pyfetchtv_has_now(self):
+        new = self.client.replace_box()  # a reconnect: the old copy no longer follows the box's messages
+        with self.assertLogs('fetchtv_pvr.fetch', 'INFO') as logs:
+            booking = await self.service.book(lineup_channel(), programme())
+        self.assertIn('The box sent its whole state again: using it', logs.output[0])
+        self.assertEqual(booking, Booking(1001, '5', 'http://box/web/1001.mpg', owned=True))
+        self.assertEqual(len(new.booked), 1)
+        self.assertEqual(self.box.booked, [])
+        self.assertIs(self.service.box, new)
+
+    async def test_booking_never_listed_is_unconfirmed(self):
+        def confirmed_only(params):
+            return [message(MessageTypeIn.RECORD_PROGRAM_SUCCESS, id=1001, program_id=params.program_id)]
+        self.box.reply = confirmed_only
+        with (patch.object(fetch, 'LISTED_TIMEOUT', 0.05), patch.object(fetch, 'LISTED_POLL', 0.01),
+              self.assertRaises(BookingUnconfirmed)):
+            await self.service.book(lineup_channel(), programme())
+
+    async def test_existing_recording_never_listed_fails(self):
+        recording = self.box.add_recording(77, 5, future=True)
+        del self.box.recordings.items[77]
+        self.box.recordings.future[77] = recording
+        with (patch.object(fetch, 'LISTED_TIMEOUT', 0.05), patch.object(fetch, 'LISTED_POLL', 0.01),
+              self.assertRaises(BookingFailed)):
+            await self.service.book(lineup_channel(), programme())
 
     async def test_book_failure(self):
         self.box.reply = self.box.reply_failure

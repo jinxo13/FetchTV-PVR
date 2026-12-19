@@ -215,9 +215,8 @@ ignored. The status page lists the ids in use; `data/scan-report.txt` lists the 
 | `/guide.xml` (also `/xmltv.xml`) | XMLTV guide, channel ids are the channel numbers |
 | `/service?method=…` | NextPVR API (v5, JSON): sessions, channels, listings, recordings, series, settings |
 | `/live?channeloid=<id>`, `/live?recording=<id>` | NextPVR live stream, and recordings played from the box (byte ranges work) |
-| `/play/<number>.m3u`, `/playlist.m3u` | a channel, or all of them, as a playlist for VLC and other players |
 | `/artwork/poster?title=…`, `/artwork/landscape?title=…`, `/artwork` | show and movie pictures from TMDB, and the page to correct matches (with `TMDB_API_KEY`) |
-| `/`, `/status.json`, `/health` | status |
+| `/`, `/status.json`, `/health` | status (the Info tab of the web page, which also has Artwork and Logs tabs) |
 | `/logs` | the end of the log, newest first, chosen by level (errors, warnings), kind of event (bookings, the box's reports, connection, live TV, NextPVR, artwork) and text |
 
 ## Development

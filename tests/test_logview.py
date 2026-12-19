@@ -93,6 +93,7 @@ class LogPageTests(AioHTTPTestCase):
         self.assertIn('<a href="/logs?kind=box">', page)
         self.assertIn('ValueError: &lt;b&gt;bad&lt;/b&gt;', page)
         self.assertIn('<option value="INFO" selected>', page)
+        self.assertIn('<a href="/">Info</a><a href="/logs" aria-current="page">Logs</a>', page)
         self.assertLess(page.index('listening on port'), page.index('Websocket connected'), 'newest first')
 
     async def test_filters(self):

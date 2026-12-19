@@ -28,7 +28,6 @@ logger = logging.getLogger(__name__)
 
 TS_CONTENT_TYPE = 'video/mp2t'
 HTML_CONTENT_TYPE = 'text/html'
-PLAYLIST_CONTENT_TYPE = 'audio/x-mpegurl'
 GUIDE_CACHE_SECONDS = 300
 GUIDE_HISTORY_MS = 6 * 3600 * 1000  # keep programmes that ended in the last six hours
 # HDHomeRun error codes sent in X-HDHomeRun-Error
@@ -184,41 +183,6 @@ async def send_live(request: web.Request, channel: LineupChannel) -> web.StreamR
         live.remove_viewer(viewer)
         logger.info('Viewer of %s disconnected (%d watching)', channel.name, live.viewer_count)
     return response
-
-
-# ---- playlists: a channel, or all of them, for a media player such as VLC ----
-def _m3u_text(value: str) -> str:
-    """value fit for one line of a playlist, and for a quoted attribute in it"""
-    return ' '.join(value.split()).replace('"', "'")
-
-
-def playlist_text(url: str, channels: list[LineupChannel]) -> str:
-    """An extended M3U playlist of channels' live streams"""
-    lines = ['#EXTM3U']
-    for channel in channels:
-        name = _m3u_text(channel.name)
-        logo = f' tvg-logo="{_m3u_text(channel.logo_url)}"' if channel.logo_url else ''
-        lines.append(f'#EXTINF:-1 tvg-chno="{_m3u_text(channel.number)}" tvg-name="{name}"{logo},'
-                     f'{_m3u_text(channel.number)} {name}')
-        lines.append(f'{url}/auto/v{channel.number}')
-    return '\n'.join(lines) + '\n'
-
-
-def _playlist_response(text: str, name: str) -> web.Response:
-    filename = re.sub(r'[^A-Za-z0-9 ._-]', '', name).strip() or 'channels'
-    return web.Response(text=text, content_type=PLAYLIST_CONTENT_TYPE, charset='utf-8',
-                        headers={'Content-Disposition': f'attachment; filename="{filename}.m3u"'})
-
-
-async def channel_playlist(request: web.Request) -> web.Response:
-    channel = find_channel(request, request.match_info['number'])
-    if channel is None:
-        raise web.HTTPNotFound(text='Unknown channel')
-    return _playlist_response(playlist_text(base_url(request), [channel]), f'{channel.number} {channel.name}')
-
-
-async def all_playlist(request: web.Request) -> web.Response:
-    return _playlist_response(playlist_text(base_url(request), request.app[LINEUP]), 'channels')
 
 
 # ---- guide ----
@@ -406,10 +370,10 @@ def _artwork_page(request: web.Request, query: str, error: str = '', status: int
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Artwork</title>
 {ARTWORK_STYLE}
+{TAB_STYLE}
 <script src="{ARTWORK_PATH}/artwork.js" defer></script>
 </head><body>
-<p><a href="/">Back</a></p>
-<h1>Artwork</h1>
+{_header(request, 'Artwork')}
 <p>Pictures come from TMDB, matched by title the first time a client asks for one. If a picture is wrong, choose
 <b>Search TMDB</b> and pick the right show or movie. Your choices are kept for good. Jellyfin keeps its own copy
 of a picture: after a change, refresh that item's images in Jellyfin.</p>
@@ -454,6 +418,23 @@ def _artwork_row(entry: dict) -> str:
               f'data-tmdb="{html.escape(entry.get("tmdb") or "")}" data-chosen="{"yes" if chosen else ""}">'
               'Search TMDB</button>')
     return f'<tr><td>{picture}</td><td>{html.escape(title)}</td><td>{match}</td><td>{button}</td></tr>'
+
+
+# ---- page header: the server's name and the tabs ----
+TAB_STYLE = """<style>.version{font-size:.5em;font-weight:normal;color:#666}
+nav.tabs{display:flex;gap:.25rem;border-bottom:1px solid #bbb;margin:0 0 1.2rem}
+nav.tabs a{padding:.4rem 1.1rem;border:1px solid #bbb;border-bottom:none;border-radius:.4rem .4rem 0 0;
+text-decoration:none;color:#333;background:#f3f3f3}nav.tabs a:hover{background:#e8e8e8}
+nav.tabs a[aria-current]{background:#fff;font-weight:600;margin-bottom:-1px}</style>"""
+
+
+def _header(request: web.Request, current: str) -> str:
+    """The page heading (the server's name and version) and the tabs, with the current one marked"""
+    tabs = [('/', 'Info'), *([(ARTWORK_PATH, 'Artwork')] if ARTWORK in request.app else []), ('/logs', 'Logs')]
+    marked = ' aria-current="page"'
+    links = ''.join(f'<a href="{path}"{marked if label == current else ""}>{label}</a>' for path, label in tabs)
+    name = html.escape(request.app[SETTINGS].friendly_name)
+    return f'<h1>{name} <small class="version">v{__version__}</small></h1>\n<nav class="tabs">{links}</nav>'
 
 
 # ---- status ----
@@ -507,25 +488,19 @@ async def index(request: web.Request) -> web.Response:
         f"<tr><td>{html.escape(item['number'])}</td><td>{html.escape(item['name'])}</td>"
         f"<td>{html.escape(item['programme'] or '')}</td><td>{item['viewers']}</td>"
         f"<td>{item['megabytes_sent']}</td></tr>" for item in status['live']) or '<tr><td colspan="5">None</td></tr>'
-    playable = request.app[SETTINGS].hdhomerun  # the streams and playlists come with the HDHomeRun front end
     channel_rows = ''.join(
-        f'<tr><td>{html.escape(c.number)}</td><td>{html.escape(c.name)}</td><td>{html.escape(c.channel_id)}</td>'
-        f'<td>{_play_links(c) if playable else ""}</td></tr>' for c in request.app[LINEUP])
-    playlist = ('<p><a href="/playlist.m3u">All channels as a playlist</a>: opens in a media player such as VLC, '
-                'which then lists the channels. Browsers cannot play these streams themselves.</p>'
-                if playable else '')
+        f'<tr><td>{html.escape(c.number)}</td><td>{html.escape(c.name)}</td><td>{html.escape(c.channel_id)}</td></tr>'
+        for c in request.app[LINEUP])
     box = status['box']
-    has_artwork = ARTWORK in request.app
-    artwork = (f'<h2>Artwork</h2><p>Show and movie pictures from TMDB: <a href="/artwork">see and correct the '
-               f'matches</a> ({len(request.app[ARTWORK].entries())} titles).</p>' if has_artwork else '')
-    notice = f' {TMDB_NOTICE}' if has_artwork else ''
+    notice = f' {TMDB_NOTICE}' if ARTWORK in request.app else ''
     page = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>{html.escape(request.app[SETTINGS].friendly_name)}</title>
 <style>body{{font-family:system-ui,sans-serif;margin:2rem;max-width:60rem}}
 table{{border-collapse:collapse}}td,th{{padding:.2rem .8rem;border-bottom:1px solid #ddd;text-align:left}}
-code{{background:#f3f3f3;padding:0 .3rem}}.version{{font-size:.5em;font-weight:normal;color:#666}}</style>
+code{{background:#f3f3f3;padding:0 .3rem}}</style>
+{TAB_STYLE}
 </head><body>
-<h1>{html.escape(request.app[SETTINGS].friendly_name)} <small class="version">FetchTV-PVR v{__version__}</small></h1>
+{_header(request, 'Info')}
 <p>Box <b>{html.escape(str(box['label']))}</b>: {'connected' if status['connected'] else 'not connected'},
 {box['active_recordings']} recording now, {html.escape(str(box['free_space_gb']))} GB free.
 Guide: {status['guide_programmes']} programmes.</p>
@@ -534,10 +509,7 @@ Guide: {status['guide_programmes']} programmes.</p>
 {_live_warnings(status)}
 <table><tr><th>No.</th><th>Channel</th><th>Programme</th><th>Viewers</th><th>MB sent</th></tr>{live_rows}</table>
 <h2>Channels ({status['channels']})</h2>
-{playlist}
-<table><tr><th>No.</th><th>Name</th><th>Fetch id</th><th></th></tr>{channel_rows}</table>
-{artwork}
-<h2>Log</h2><p><a href="/logs">See the log</a>: errors, warnings and each kind of event.</p>
+<table><tr><th>No.</th><th>Name</th><th>Fetch id</th></tr>{channel_rows}</table>
 <p><small>Not affiliated with Fetch TV.{notice}</small></p>
 </body></html>"""
     return web.Response(text=page, content_type=HTML_CONTENT_TYPE)
@@ -593,9 +565,9 @@ async def logs_page(request: web.Request) -> web.Response:
     name = html.escape(request.app[SETTINGS].friendly_name)
     rows = _log_rows(shown) or '<tr><td colspan="4">Nothing matches.</td></tr>'
     page = f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Log: {name}</title>{LOG_STYLE}</head><body>
-<h1>Log</h1>
-<p><a href="/">Back to {name}</a>. The newest {len(found)} entries of {html.escape(str(path.name))}
+<html lang="en"><head><meta charset="utf-8"><title>Log: {name}</title>{LOG_STYLE}{TAB_STYLE}</head><body>
+{_header(request, 'Logs')}
+<p>The newest {len(found)} entries of {html.escape(str(path.name))}
 (debug entries only appear with <code>LOG_LEVEL=DEBUG</code>).</p>
 {_log_counts(found)}
 <form method="get" action="/logs">
@@ -610,12 +582,6 @@ async def logs_page(request: web.Request) -> web.Response:
     response = web.Response(text=page, content_type=HTML_CONTENT_TYPE)
     response.headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
     return response
-
-
-def _play_links(channel: LineupChannel) -> str:
-    number = html.escape(channel.number)
-    return (f'<a href="/play/{number}.m3u" title="Open in a media player">play</a> '
-            f'<a href="/auto/v{number}" title="The stream itself: copy it into a media player">stream</a>')
 
 
 def _setup_text(settings: Settings, url: str) -> str:
@@ -687,8 +653,6 @@ def _add_hdhomerun(app: web.Application) -> None:
         web.post('/lineup.post', lineup_post),
         web.get('/device.xml', device_xml),
         web.get(f'/auto/v{number}', stream, allow_head=False),  # HEAD must not start a recording
-        web.get(f'/play/{number}.m3u', channel_playlist),
-        web.get('/playlist.m3u', all_playlist),
         web.get(f'/tuner{{tuner:\\d}}/v{number}', stream, allow_head=False),
         web.get('/guide.xml', guide_xml),
         web.get('/xmltv.xml', guide_xml),
