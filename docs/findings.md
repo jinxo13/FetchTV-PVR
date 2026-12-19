@@ -115,6 +115,20 @@ Live TV = record the programme on now and stream the growing file:
   NOW_PLAYING as it boots. pyfetchtv recovers by itself: it keeps pinging, and the first PONG from an unknown box
   makes it send ARE_YOU_ALIVE. For the first couple of minutes after that, bookings were unreliable (one never
   listed, one listed but never recorded); after that all worked.
+- **Lost messages and lockups (19 Dec 2026).** With FetchTV-PVR in use the box sometimes stopped recording and
+  could not show channels until it was restarted; FetchTVWeb alone has not done that. No log of such a lockup was
+  kept, so the cause is not proven, but the code had ways to leave recordings running. The control websocket
+  drops now and then (three times in the PVR's first 20 minutes after a restart; FetchTVWeb, on the same account,
+  three times in a day, once two minutes after the PVR connected: the two may disconnect each other). pyfetchtv's
+  `send_message` returns False when the socket is closed, but `cancel_recording` and `delete_recordings` drop
+  that, so a cancel or delete sent then is lost silently; the PVR forgot the recording anyway, which then ran on to
+  the end of its programme plus padding, holding a tuner, and stayed on the box. A booking the box confirmed after
+  the 10 s wait was also left running, and listed as the user's. Now live TV keeps a recording until the box
+  confirms deleting it (`PENDING_DELETE_RECORDINGS_BY_ID_SUCCESS`, which pyfetchtv passes on as
+  `RECORDINGS_DELETE` without marking the recordings pending delete) and releases it again every 30 s; it looks
+  for an unconfirmed booking until the programme ends; and after a booking that never records it starts no new
+  channel for two minutes. The box's `RECORDINGS_UPDATE` carries its active recordings, so a stopped recording
+  leaves `recordings.active` with its stop event.
 - Channels on the same multiplex have identical PAT programme lists, which can be used for tuner planning.
 
 ## Control API (pyfetchtv) timings
@@ -250,6 +264,10 @@ All five were made on pyfetchtv's `pvr-support` branch (17 Dec 2026), with tests
 4. Expose `series_crid`, `program_crid` and `flags` (decode new/repeat/live for "new episodes only").
 5. Log the type and contents of unknown messages (the empty `'frag': 'MESSAGE'` frames). These may come from
    another client on the same account.
+
+Still needed (19 Dec 2026): return whether a message was sent from the box's commands (`cancel_recording`,
+`delete_recordings`, `record_program`), so a lost one can be sent again at once; and mark the recordings in a
+`PENDING_DELETE_RECORDINGS_BY_ID_SUCCESS` as pending delete.
 
 ## FetchTV-Helpers
 

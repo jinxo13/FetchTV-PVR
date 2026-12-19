@@ -17,6 +17,15 @@ next one and joins the two recordings on the broadcaster's clock (PCR), so viewi
 Viewers of the same channel share one recording. When the last viewer leaves, the recordings it made are
 cancelled and deleted after `IDLE_SECONDS`. It never changes what is on the TV.
 
+The box's control connection drops now and then, and a cancel or delete sent while it is down is lost without an
+error. A live TV recording therefore stays on the server's list (and in `data/state.json`) until the box confirms
+deleting it; one it has not confirmed is cancelled and deleted again every 30 seconds, and the status page lists it.
+When the box does not answer a booking in time, the server looks out for that recording until the programme ends
+and deletes it if the box took the booking after all. When the box takes a booking but never records it (its tuners
+can get stuck that way until it is restarted), no new channel is started for two minutes, so media servers trying
+again do not pile up bookings; the status page says so. The log is also kept in `data/logs/fetchtv-pvr.log` (5 MB,
+and three older files), so it outlives the container.
+
 Recordings are made per multiplex: the box has 3 tuners and up to 6 recordings. `TUNER_COUNT` (default 2) limits
 how many channels can be watched at once, leaving a tuner for the box's own scheduled recordings. Your own
 recordings are never cancelled or deleted: if the programme is already being recorded, that recording is used.
@@ -147,7 +156,7 @@ and in `.env`: `TRUSTED_PROXIES=172.16.0.0/12` (Docker's networks, where the pro
 | `IDLE_SECONDS` | `20` | how long a channel keeps recording after its last viewer leaves |
 | `TERMINAL_ID` | | which box, if the account has several |
 | `TZ` | `Australia/Sydney` | time zone of the guide's times (e.g. `Australia/Perth`) |
-| `DATA_DIR` | `data` (`/data` in Docker) | `channels.json`, state, and the NextPVR id numbers |
+| `DATA_DIR` | `data` (`/data` in Docker) | `channels.json`, state, the NextPVR id numbers, TMDB matches and the log |
 | `LOG_LEVEL` | `INFO` | |
 
 ## Channels

@@ -92,6 +92,10 @@ class Settings:
     def state_file(self) -> Path:
         return self.data_dir / 'state.json'
 
+    @property
+    def log_file(self) -> Path:
+        return self.data_dir / 'logs' / 'fetchtv-pvr.log'
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         env = os.environ if env is None else env

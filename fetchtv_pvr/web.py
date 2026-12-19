@@ -472,7 +472,23 @@ def _status(request: web.Request) -> dict:
         'live': [{'number': live.channel.number, 'name': live.channel.name, 'viewers': live.viewer_count,
                   'programme': live.programme.title if live.programme else None,
                   'megabytes_sent': round(live.bytes_sent / 1e6, 1)} for live in request.app[LIVE].channels],
+        'tuners_stuck': request.app[LIVE].stuck,
+        'awaiting_delete': sorted(request.app[LIVE].unreleased_ids),
     }
+
+
+def _live_warnings(status: dict) -> str:
+    """What the status page says when live TV's recordings are not being cleared or the box looks stuck"""
+    warnings = []
+    if status['tuners_stuck']:
+        warnings.append('<p><b>The box took a recent booking but never recorded it: its tuners may be stuck.</b> No '
+                        'new channel is started for two minutes. If this goes on, restart the box (it takes about '
+                        '10 minutes to come back).</p>')
+    if status['awaiting_delete']:
+        warnings.append(f"<p><b>Live TV recordings the box has not confirmed deleting:</b> "
+                        f"{', '.join(str(i) for i in status['awaiting_delete'])}. They are deleted again every "
+                        f"30 seconds.</p>")
+    return ''.join(warnings)
 
 
 async def status_json(request: web.Request) -> web.Response:
@@ -515,6 +531,7 @@ code{{background:#f3f3f3;padding:0 .3rem}}</style>
 Guide: {status['guide_programmes']} programmes.</p>
 {_setup_text(request.app[SETTINGS], url)}
 <h2>Watching ({len(status['live'])} of {status['tuners']} tuners)</h2>
+{_live_warnings(status)}
 <table><tr><th>No.</th><th>Channel</th><th>Programme</th><th>Viewers</th><th>MB sent</th></tr>{live_rows}</table>
 <h2>Channels ({status['channels']})</h2>
 {playlist}

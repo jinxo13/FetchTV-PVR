@@ -9,8 +9,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from fetchtv_pvr import live
-from fetchtv_pvr.fetch import now_ms
 from fetchtv_pvr.guide import Guide
+from fetchtv_pvr.fetch import Booking, BookingFailed, FetchError, now_ms
 from fetchtv_pvr.live import LiveError, LiveManager, NoProgramme, StartPoints, TunersBusy, Viewer, first_pat_offset
 from fetchtv_pvr.ts import PACKET_SIZE, Pat, iter_packets, packet_pid, read_pcr
 from tests.fakes import FakeFetch, epg, lineup_channel, row
@@ -204,6 +204,19 @@ class StreamTests(LiveTestCase):
         self.assertEqual(self.manager.channels, [])
         self.assertEqual(self.fetch.released, [1])
 
+    async def test_a_booking_never_recorded_holds_off_new_channels(self):
+        self.box.not_found[1] = 1000
+        with patch.object(live, 'PLAYABLE_TIMEOUT', 0.1), self.assertLogs('fetchtv_pvr.live', 'WARNING'):
+            _, viewer = await self.manager.watch(lineup_channel())
+            self.assertEqual(await collect(viewer, 1), b'')
+        await asyncio.sleep(0.05)
+        self.assertTrue(self.manager.stuck)
+        with self.assertRaises(TunersBusy):
+            await self.manager.watch(lineup_channel(number='30', channel_id='other'))
+        self.assertEqual(len(self.fetch.booked), 1, 'nothing more booked')
+        self.manager.stuck_until = 0
+        self.assertFalse(self.manager.stuck)
+
     async def test_http_error_stops_the_channel(self):
         self.box.not_found[1] = 1000
         with patch.object(live, 'PLAYABLE_TIMEOUT', 0.1), self.assertLogs('fetchtv_pvr.live', 'ERROR'):
@@ -251,8 +264,9 @@ class ManagerTests(LiveTestCase):
 
         async def releasing(bookings):
             await asyncio.sleep(release_seconds)
-            await release(bookings)
+            left = await release(bookings)
             order.extend(f'release {b.recording_id}' for b in bookings)
+            return left
 
         self.fetch.book, self.fetch.release = booking, releasing
         return order
@@ -311,6 +325,112 @@ class ManagerTests(LiveTestCase):
         await manager.close()
         self.assertEqual(self.fetch.released, [9])
         self.assertEqual(json.loads(self.state_file.read_text())['recordings'], [])
+
+    def saved(self) -> list[int]:
+        return [r['recording_id'] for r in json.loads(self.state_file.read_text())['recordings']]
+
+    async def test_an_unconfirmed_release_is_kept_and_released_again(self):
+        self.fetch.not_deleting.add(1)
+        channel, viewer = await self.manager.watch(lineup_channel())
+        channel.remove_viewer(viewer)
+        await asyncio.sleep(0.1)
+        self.assertEqual((self.manager.unreleased_ids, self.saved(), self.manager.temporary_ids), ({1}, [1], {1}))
+        self.fetch.connected = False
+        await self.manager.sweep()
+        self.assertEqual(self.fetch.released, [1], 'nothing sent while not connected')
+        self.fetch.connected = True
+        await self.manager.sweep()
+        self.assertEqual(self.manager.unreleased_ids, {1}, 'still not confirmed')
+        self.fetch.not_deleting.clear()
+        await self.manager.sweep()
+        self.assertEqual((self.fetch.released, self.manager.unreleased_ids, self.saved()), ([1, 1, 1], set(), []))
+
+    async def test_a_failed_release_is_kept(self):
+        async def broken(_bookings):
+            raise FetchError('Not connected')
+        self.fetch.release = broken
+        channel, _ = await self.manager.watch(lineup_channel())
+        with self.assertLogs('fetchtv_pvr.live', 'ERROR'):
+            await self.manager.stop(channel)
+        self.assertEqual((self.manager.unreleased_ids, self.saved()), ({1}, [1]))
+
+    async def test_the_sweep_runs_by_itself(self):
+        manager = LiveManager(self.fetch, 2, 0, self.state_file)
+        await manager.open(sweep_seconds=0.01)
+        self.fetch.not_deleting.add(9)
+        await manager.release([Booking(9, '3', 'u', owned=True)])
+        self.fetch.not_deleting.clear()
+        for _ in range(100):
+            if not manager.unreleased_ids:
+                break
+            await asyncio.sleep(0.01)
+        await manager.close()
+        self.assertEqual(manager.unreleased_ids, set())
+
+    async def test_a_broken_sweep_is_logged_and_goes_on(self):
+        manager = LiveManager(self.fetch, 2, 0, self.state_file)
+        calls = []
+
+        async def broken():
+            calls.append(1)
+            raise FetchError('Not connected')
+        manager.sweep = broken
+        with self.assertLogs('fetchtv_pvr.live', 'ERROR'):
+            await manager.open(sweep_seconds=0.01)
+            await asyncio.sleep(0.05)
+        await manager.close()
+        self.assertGreater(len(calls), 1)
+
+    async def test_reusing_a_recording_being_released_makes_it_live_tvs_again(self):
+        self.fetch.not_deleting.add(1)
+        channel, _ = await self.manager.watch(lineup_channel())
+        await self.manager.stop(channel)
+        reused = Booking(1, '1', 'u', owned=False)  # the box still records it: book() found it as existing
+        self.assertEqual(self.manager.claim(reused), Booking(1, '1', 'u', owned=True))
+        self.assertEqual(self.manager.unreleased_ids, set())
+        users = Booking(5, '7', 'u', owned=False)
+        self.assertIs(self.manager.claim(users), users, "the user's own recording stays theirs")
+
+    async def test_a_booking_the_box_takes_late_is_removed(self):
+        self.fetch.unconfirmed_next = 1
+        with self.assertRaises(BookingFailed):
+            await self.manager.watch(lineup_channel())
+        program_id = self.fetch.guide().at(500001, now_ms()).program_id
+        await self.manager.sweep()
+        self.assertEqual(self.fetch.released, [], 'not taken yet')
+        self.fetch.late[str(program_id)] = 77
+        with self.assertLogs('fetchtv_pvr.live', 'WARNING'):
+            await self.manager.sweep()
+        self.assertEqual((self.fetch.released, self.manager.unreleased_ids), ([77], set()))
+        await self.manager.sweep()
+        self.assertEqual(self.fetch.released, [77], 'looked for once only')
+
+    async def test_a_late_booking_is_looked_for_until_its_programme_ends(self):
+        self.manager._late['3'] = now_ms() - 1
+        self.fetch.late['3'] = 77
+        await self.manager.sweep()
+        self.assertEqual((self.fetch.released, self.manager._late), ([], {}))
+
+    async def test_a_late_booking_that_live_tv_booked_again_is_left_alone(self):
+        self.fetch.unconfirmed_next = 1
+        with self.assertRaises(BookingFailed):
+            await self.manager.watch(lineup_channel())
+        program_id = str(self.fetch.guide().at(500001, now_ms()).program_id)
+        channel, _ = await self.manager.watch(lineup_channel())  # booked properly this time: recording 1
+        self.assertEqual(self.manager._late, {}, 'booked: no longer looked for')
+        self.manager._late[program_id] = now_ms() + 60_000
+        self.fetch.late[program_id] = 1
+        await self.manager.sweep()
+        self.assertEqual((self.fetch.released, self.manager._late), ([], {}))
+        self.assertEqual(self.manager.channels, [channel])
+
+    async def test_unconfirmed_leftovers_stay_in_the_state_file(self):
+        self.state_file.write_text(json.dumps({'recordings': [{'recording_id': 9, 'program_id': '3'}]}))
+        self.fetch.not_deleting.add(9)
+        manager = LiveManager(self.fetch, 2, 0, self.state_file)
+        await manager.open()
+        self.assertEqual((manager.unreleased_ids, self.saved()), ({9}, [9]))
+        await manager.close()
 
     async def test_unreadable_state_is_ignored(self):
         self.state_file.write_text('{not json')

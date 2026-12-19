@@ -25,7 +25,7 @@ which is git-ignored; read it too if it exists.
   - `guide.py` (guide index + XMLTV), `lineup.py` (channels.json / automatic), `web.py` (HTTP), `config.py`.
 - `tests/`: offline unittest suite (fakes of pyfetchtv and of the box's DLNA server).
 - `tools/sonar_scan.sh`, `tools/sonar_issues.py`: SonarQube scan and report.
-- `data/` (git-ignored): `channels.json`, `state.json`, `nextpvr-ids.json`, `nextpvr-sessions.json`, `artwork/`
+- `data/` (git-ignored): `channels.json`, `state.json`, `nextpvr-ids.json`, `nextpvr-sessions.json`, `logs/`, `artwork/`
   (TMDB matches in `index.json`, and the pictures).
 
 ## Commands

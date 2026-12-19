@@ -43,6 +43,8 @@ class StubLiveChannel:
 class StubLive:
     def __init__(self):
         self.error = None
+        self.stuck = False
+        self.unreleased_ids: set[int] = set()
         self.chunks = [b'a' * 188, b'b' * 188]
         self.watching = []
 
@@ -161,8 +163,18 @@ class WebTests(AioHTTPTestCase):
         self.assertIn('<a href="/playlist.m3u">', page)
         self.assertIn("default-src 'none'", response.headers['Content-Security-Policy'])
         self.assertEqual(response.headers['X-Frame-Options'], 'DENY')
+        self.assertNotIn('tuners may be stuck', page)
         self.fetch.connected = False
         self.assertEqual((await self.client.get('/health')).status, 503)
+
+    async def test_status_warns_of_stuck_tuners_and_recordings_not_deleted(self):
+        self.live.stuck = True
+        self.live.unreleased_ids = {12, 5}
+        status = await (await self.client.get('/status.json')).json()
+        self.assertEqual((status['tuners_stuck'], status['awaiting_delete']), (True, [5, 12]))
+        page = await (await self.client.get('/')).text()
+        self.assertIn('its tuners may be stuck', page)
+        self.assertIn('the box has not confirmed deleting:</b> 5, 12.', page)
 
 
 class ConfiguredBaseUrlTests(AioHTTPTestCase):

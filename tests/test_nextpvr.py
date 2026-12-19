@@ -170,6 +170,8 @@ class StubLive:
         self.temporary: set[int] = set()
         self.http: aiohttp.ClientSession | None = None
         self.channels = []
+        self.stuck = False
+        self.unreleased_ids: set[int] = set()
 
     @property
     def temporary_ids(self):
