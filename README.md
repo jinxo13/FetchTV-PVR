@@ -89,7 +89,9 @@ can be corrected on the server's Artwork page (`/artwork`, linked from the statu
 title opens a search of TMDB (with the title, or other words) listing shows and movies with their posters, exact
 titles first and then the closest matches, each with a match score (fuzzy matching with RapidFuzz); choose **Use
 this** on the right one, or **No picture**. Jellyfin keeps its own copy of a picture, so refresh the
-item's images there after a correction. Titles are sent to TMDB; nothing else is.
+item's images there after a correction. `/artwork/details?title=…` gives what TMDB says about a title's show or
+movie as JSON (overview, genres, TMDB rating, seasons, network, first and last aired), kept for a week; FetchTVWeb
+shows it. Titles are sent to TMDB; nothing else is.
 
 ### Plex
 
