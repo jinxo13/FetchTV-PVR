@@ -16,7 +16,8 @@ from pathlib import Path
 import aiohttp
 from pyfetchtv.api.json_objects.epg import Program
 
-from fetchtv_pvr.fetch import DEFAULT_LAG_MINUTES, Booking, BookingFailed, BookingUnconfirmed, FetchService, now_ms
+from fetchtv_pvr.fetch import (DEFAULT_LAG_MINUTES, Booking, BookingFailed, BookingUnconfirmed, FetchService, NotSent,
+                               now_ms)
 from fetchtv_pvr.lineup import LineupChannel
 from fetchtv_pvr.playback import BoxStream, box_range
 from fetchtv_pvr.ts import (PACKET_SIZE, PAT_PID, ContinuityRestamper, DataStreamFilter, PacketAligner, Pat,
@@ -339,7 +340,7 @@ class LiveChannel:
             if following is not None:
                 try:
                     return following, await self._book(following)
-                except BookingFailed as error:
+                except (BookingFailed, NotSent) as error:  # NotSent: Fetch is reconnecting
                     logger.warning('%s; retrying', error)
             await asyncio.sleep(RETRY_SECONDS)
 

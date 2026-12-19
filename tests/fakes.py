@@ -82,6 +82,7 @@ class FakeBox:
         self.series_cancelled: list = []
         self.series_reply = True  # whether the box confirms series changes
         self.delete_reply = True  # whether the box confirms deletes (a message sent while offline is lost)
+        self.connected = True  # whether commands are sent: pyfetchtv returns False while the connection is down
         self.refreshes = 0
         self.next_id = 1000
         self.reply: Callable | None = self.reply_success
@@ -114,11 +115,16 @@ class FakeBox:
         return True
 
     def record_program(self, params):
+        if not self.connected:
+            return False
         self.booked.append(params)
         for reply in (self.reply(params) if self.reply else []):
             threading.Timer(0.01, self.publish, args=(reply,)).start()
+        return True
 
     def cancel_recording(self, program_id):
+        if not self.connected:
+            return False
         self.cancelled.append(program_id)
         recording = next((r for r in self.recordings.items.values() if str(r.program_id) == str(program_id)), None)
         if recording is not None:  # the box's update carries its active recordings, without this one now
@@ -128,27 +134,37 @@ class FakeBox:
             command = MessageTypeIn.RECORD_PROGRAM_STOP if started else MessageTypeIn.RECORD_PROGRAM_CANCEL
             stop = message(command, id=recording.id, program_id=program_id)
             threading.Timer(0.01, self.publish, args=(stop,)).start()
+        return True
 
     def delete_recordings(self, ids):
+        if not self.connected:
+            return False
         self.deleted.extend(ids)
         if self.delete_reply:
             data = [{'id': i} for i in ids]
             reply = SubscriberMessage(0, data, MessageType.RECORDINGS, MessageTypeIn.RECORDINGS_DELETE, TERMINAL_ID)
             threading.Timer(0.01, self.publish, args=(reply,)).start()
+        return True
 
     def record_series(self, params):
+        if not self.connected:
+            return False
         self.series_booked.append(params)
         if self.series_reply:
             self.recordings.series.append(series_tag(params.series_link, channel_id=params.channel_id))
             reply = message(MessageTypeIn.SERIES_TAG_LIST, MessageType.SERIES)
             threading.Timer(0.01, self.publish, args=(reply,)).start()
+        return True
 
     def cancel_series(self, program_id, series_link):
+        if not self.connected:
+            return False
         self.series_cancelled.append((program_id, series_link))
         if self.series_reply:
             self.recordings.series[:] = [s for s in self.recordings.series if s.series_link != series_link]
             reply = message(MessageTypeIn.SERIES_TAG_LIST, MessageType.SERIES)
             threading.Timer(0.01, self.publish, args=(reply,)).start()
+        return True
 
 
 class FakeClient:
@@ -179,15 +195,6 @@ class FakeClient:
     def get_boxes(self):
         return dict(self._boxes) if self.login_ok else {}
 
-    def get_box(self, terminal_id):
-        return self._boxes.get(terminal_id) if self.login_ok else None
-
-    def replace_box(self):
-        """Like pyfetchtv when the box sends its whole state (I_AM_ALIVE, on every reconnect): a new copy"""
-        self.box = FakeBox(self.publish)
-        self._boxes = {terminal_id: self.box for terminal_id in self._boxes}
-        return self.box
-
     def close(self):
         self.closed = True
 
@@ -202,6 +209,7 @@ class FakeFetch:
         self.released: list = []
         self.fail_next = 0
         self.unconfirmed_next = 0  # bookings the box does not confirm
+        self.not_sent_next = 0  # bookings not sent: the connection to Fetch is down
         self.not_deleting: set[int] = set()  # recordings whose release the box does not confirm
         self.late: dict[str, int] = {}  # programme id: a recording the box took after an unconfirmed booking
         self.connected = True
@@ -216,6 +224,10 @@ class FakeFetch:
             self.fail_next -= 1
             from fetchtv_pvr.fetch import BookingFailed
             raise BookingFailed('no tuner')
+        if self.not_sent_next:
+            self.not_sent_next -= 1
+            from fetchtv_pvr.fetch import NotSent
+            raise NotSent('Could not record: the connection to Fetch is down')
         if self.unconfirmed_next:
             self.unconfirmed_next -= 1
             from fetchtv_pvr.fetch import BookingUnconfirmed

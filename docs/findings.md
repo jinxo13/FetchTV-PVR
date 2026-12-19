@@ -147,13 +147,19 @@ Live TV = record the programme on now and stream the growing file:
 
 - Login about 0.13 s, box found about 1.1 s, ping round trip about 0.04 s.
 - Book a future programme: `RECORD_PROGRAM_SUCCESS` about 1.4 s. Cancel: `RECORD_PROGRAM_CANCEL` about 0.7 s.
-- pyfetchtv makes a **new box object** each time the box sends its whole state (`I_AM_ALIVE`), and since 0.7.4 it
-  asks for that after every websocket reconnect; only the new copy follows the box's messages. A service that keeps
-  the first copy sees no new recordings after a reconnect (seen 20 Dec 2026): live TV's booking was confirmed, but
-  the recording was missing from `recordings.items`, so its DLNA address was unknown (`KeyError`) and the recording
-  was left on the box untracked. Later tries waited on the old copy and timed out. The service now asks pyfetchtv
-  for the current copy (`get_box`) each time, waits up to 10 s for a confirmed recording to be listed, and counts
-  one never listed as unconfirmed, which is removed once the box lists it.
+- Dropped connections (20 Dec 2026). The websocket to Fetch drops often and usually reconnects within seconds;
+  pyfetchtv (since 0.7.4) then asks each box for its whole state (`I_AM_ALIVE`). Before 0.8.0 that made a **new box
+  object**, and only the new copy followed the box's messages: a service that kept the first copy saw no new
+  recordings after a reconnect (live TV's confirmed booking was missing from `recordings.items`, a `KeyError` on its
+  DLNA address, and the recording was left on the box untracked). The box also sends nothing for what happened while
+  the connection was down, so a cancel or stop it carried out then never arrived. Since 0.8.0 pyfetchtv updates the
+  same box in place and publishes the differences as the usual messages (`RECORD_PROGRAM_STOP`, `CANCEL`, `SUCCESS`,
+  `START`, `RECORDINGS_DELETE`, series added or cancelled), then `BOX_FOUND`; and each command returns `False` when
+  it was not sent (it is not sent later). The service raises `NotSent` for those: live TV fails a booking at once
+  (chaining to the next programme retries), leaves a release to the 30 s sweep, and the NextPVR API reports the
+  failure. A user's delete that was sent but that the box still ignores 30 s later, when it next resends its state,
+  is shown again so it can be retried. A confirmed recording is waited for up to 10 s to be listed; one never listed
+  counts as unconfirmed, and is removed once the box lists it.
 - Series add and cancel: confirmed by **`SERIES_TAG_LIST`** (about 1.2 s), not `SERIES_ADDED`/`SERIES_CANCELLED`.
   pyfetchtv's cached scheduled list goes stale, so re-request it after changes.
 - `SERIES_TAG_LIST` (confirmed live 17 Dec 2026): `message.data` is a plain list of series tags with keys

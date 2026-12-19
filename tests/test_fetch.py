@@ -9,7 +9,8 @@ from pyfetchtv.api.fetchtv_interface import SubscriberMessage
 
 from fetchtv_pvr import fetch
 from fetchtv_pvr.config import Settings
-from fetchtv_pvr.fetch import Booking, BookingFailed, BookingUnconfirmed, FetchError, FetchService, device_id
+from fetchtv_pvr.fetch import (Booking, BookingFailed, BookingUnconfirmed, FetchError, FetchService, NotSent,
+                               device_id)
 from fetchtv_pvr.guide import Guide
 from tests.fakes import TERMINAL_ID, FakeClient, epg, lineup_channel, message, row
 
@@ -53,16 +54,6 @@ class FetchServiceTests(unittest.IsolatedAsyncioTestCase):
         booking = await self.service.book(lineup_channel(), programme())
         self.assertEqual(booking, Booking(1001, '5', 'http://box/web/1001.mpg', owned=True))
 
-    async def test_book_uses_the_box_pyfetchtv_has_now(self):
-        new = self.client.replace_box()  # a reconnect: the old copy no longer follows the box's messages
-        with self.assertLogs('fetchtv_pvr.fetch', 'INFO') as logs:
-            booking = await self.service.book(lineup_channel(), programme())
-        self.assertIn('The box sent its whole state again: using it', logs.output[0])
-        self.assertEqual(booking, Booking(1001, '5', 'http://box/web/1001.mpg', owned=True))
-        self.assertEqual(len(new.booked), 1)
-        self.assertEqual(self.box.booked, [])
-        self.assertIs(self.service.box, new)
-
     async def test_booking_never_listed_is_unconfirmed(self):
         def confirmed_only(params):
             return [message(MessageTypeIn.RECORD_PROGRAM_SUCCESS, id=1001, program_id=params.program_id)]
@@ -78,6 +69,36 @@ class FetchServiceTests(unittest.IsolatedAsyncioTestCase):
         with (patch.object(fetch, 'LISTED_TIMEOUT', 0.05), patch.object(fetch, 'LISTED_POLL', 0.01),
               self.assertRaises(BookingFailed)):
             await self.service.book(lineup_channel(), programme())
+
+    async def test_a_booking_not_sent_fails_at_once(self):
+        self.box.connected = False
+        with self.assertRaises(NotSent) as raised:
+            await self.service.book(lineup_channel(), programme())
+        self.assertIn('Could not record News', str(raised.exception))
+        self.assertEqual((self.box.booked, self.service._waiters), ([], []))
+
+    async def test_release_not_sent_is_left_for_later(self):
+        booking = await self.service.book(lineup_channel(), programme())
+        self.box.connected = False
+        with self.assertLogs('fetchtv_pvr.fetch', 'WARNING'):
+            self.assertEqual(await self.service.release([booking]), [booking])
+        self.assertEqual((self.box.cancelled, self.box.deleted), ([], []))
+        self.box.connected = True  # reconnected: the next sweep releases it
+        self.assertEqual(await self.service.release([booking]), [])
+        self.assertEqual(self.box.deleted, [booking.recording_id])
+
+    async def test_a_delete_not_sent_after_the_cancel_is_left_for_later(self):
+        booking = await self.service.book(lineup_channel(), programme())
+        sent = self.box.cancel_recording
+
+        def cancel_then_drop(program_id):
+            result = sent(program_id)
+            self.box.connected = False
+            return result
+        self.box.cancel_recording = cancel_then_drop
+        with self.assertLogs('fetchtv_pvr.fetch', 'WARNING'):
+            self.assertEqual(await self.service.release([booking]), [booking])
+        self.assertEqual(self.box.deleted, [])
 
     async def test_book_failure(self):
         self.box.reply = self.box.reply_failure
@@ -250,9 +271,31 @@ class UserRecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.service.remove_for_user(72))  # already gone
         self.assertFalse(await self.service.remove_for_user(999))
 
+    async def test_a_delete_not_sent_keeps_the_recording_shown(self):
+        self.box.add_recording(74, 8, future=False)
+        self.box.connected = False
+        with self.assertRaises(NotSent):
+            await self.service.remove_for_user(74)
+        self.assertNotIn(74, self.service.deleted)
+
+    async def test_a_lost_delete_is_shown_again_when_the_box_resends_its_state(self):
+        self.box.add_recording(75, 8, future=False)
+        self.box.add_recording(76, 9, future=False)
+        self.box.delete_reply = False  # sent, but lost: the box still lists them
+        for recording_id in (75, 76):
+            self.assertTrue(await self.service.remove_for_user(recording_id))
+        box_found = message(MessageTypeIn.BOX_FOUND, MessageType.BOX)
+        self.service._dispatch(box_found)  # too soon to tell
+        self.assertEqual(self.service.deleted, {75, 76})
+        del self.box.recordings.items[76]  # the box dropped this one after all
+        with patch.object(fetch, 'LOST_DELETE_SECONDS', 0), self.assertLogs('fetchtv_pvr.fetch', 'WARNING') as logs:
+            self.service._dispatch(box_found)
+        self.assertIn('never got the delete of recordings [75]', logs.output[0])
+        self.assertEqual(self.service.deleted, set())
+
     async def test_an_unconfirmed_stop_only_warns(self):
         self.box.add_recording(73, 8, future=False, active=True)
-        self.box.cancel_recording = lambda program_id: None
+        self.box.cancel_recording = lambda program_id: True  # sent, but the box never confirms it
         with patch.object(fetch, 'STOP_TIMEOUT', 0.05), self.assertLogs('fetchtv_pvr.fetch', 'WARNING'):
             self.assertTrue(await self.service.remove_for_user(73))
         self.assertEqual(self.box.deleted, [73])

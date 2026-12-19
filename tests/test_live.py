@@ -167,6 +167,20 @@ class StreamTests(LiveTestCase):
             await asyncio.sleep(0.02)
         self.assertEqual(self.fetch.released, [1])  # the finished recording is deleted straight away
 
+    async def test_the_next_booking_is_retried_while_fetch_reconnects(self):
+        self.fetch._guide = two_programme_guide(now_ms() + 1000)
+        self.box.files[1] = stream_of(pat_packet(MULTIPLEX_PAT), pcr_packet(2310, 1000))
+        self.box.files[2] = stream_of(pat_packet(MULTIPLEX_PAT), pcr_packet(2310, 2000), packet(515, b'two'))
+        with self.assertLogs('fetchtv_pvr.live', 'WARNING') as logs:
+            _, viewer = await self.manager.watch(lineup_channel())
+            self.fetch.not_sent_next = 1
+            await collect(viewer, 2 * PACKET_SIZE)
+            self.fetch.stopped_event(1).set()
+            second = await collect(viewer, 2 * PACKET_SIZE, seconds=2)
+        self.assertEqual(read_pcr(second[:PACKET_SIZE]), 2000)
+        self.assertEqual([title for title, _ in self.fetch.booked], ['First', 'Second'])
+        self.assertTrue(any('connection to Fetch is down; retrying' in line for line in logs.output))
+
     async def test_connection_held_open_after_the_recording_stops(self):
         self.fetch._guide = two_programme_guide(now_ms() + 1000)
         self.box.files[1] = stream_of(pat_packet(MULTIPLEX_PAT), pcr_packet(2310, 1000))
