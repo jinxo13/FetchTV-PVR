@@ -24,6 +24,7 @@ import os
 import re
 import time
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -59,6 +60,7 @@ SHORTER_WORDS = (3, 2)  # the shorter forms: the title's first words
 MEDIA_PREFERENCE = 3  # added to the score of a result of the kind the guide's details point to, for ordering
 PREFIX_REST_WORDS = 3  # what is left after a possessive prefix must be this long to be looked up on its own
 DETAILS_MAX_AGE_SECONDS = 7 * 86400  # a show's details (seasons, rating) are fetched again after this long
+MOVIE_GENRE = 'Movie'  # the genre that makes Jellyfin file a programme under movies (NextPVR and XMLTV alike)
 REFERENCE = re.compile(r'(?:themoviedb\.org/)?(tv|movie)/(\d+)', re.IGNORECASE)
 
 
@@ -95,6 +97,30 @@ class Hint:
 
     def merge(self, other: Hint) -> Hint:
         return Hint(self.genre or other.genre, self.episodic or other.episodic, max(self.minutes, other.minutes))
+
+
+def programme_hint(genre, season, episode, start_ms, end_ms) -> Hint:
+    """What one guide programme or recording says about its title"""
+    minutes = max(0, ((end_ms or 0) - (start_ms or 0)) // 60000)
+    return Hint(genre or '', bool(_positive(season) or _positive(episode)), minutes)
+
+
+@dataclass(frozen=True)
+class Facts:
+    """What the saved TMDB match and details say about one programme, for the guide and the NextPVR API"""
+    movie: bool = False
+    year: int | None = None  # a movie's release year
+    genres: tuple[str, ...] = ()  # TMDB's genres of the show or movie
+    overview: str = ''  # TMDB's description of the whole show or movie
+    backdrop: bool = False  # TMDB has a wide picture of it
+
+    def genres_with(self, own: str | None) -> list[str]:
+        """The programme's own genre, 'Movie' for a movie, then TMDB's genres, each once"""
+        found: list[str] = []
+        for genre in (own, MOVIE_GENRE if self.movie else None, *self.genres):
+            if genre and genre.casefold() not in {g.casefold() for g in found}:
+                found.append(genre)
+        return found
 
 
 def loose_words(title: str) -> list[str]:
@@ -206,6 +232,7 @@ class Artwork:
         self._failed: dict[str, float] = {}  # title key: when TMDB last failed to answer about it
         self._locks: dict[str, asyncio.Lock] = {}
         self._calls = asyncio.Semaphore(LOOKUPS_AT_ONCE)
+        self._details: dict[str, dict | None] = {}  # reference: the details kept on disk, as last read or written
         self._load()
 
     def open(self) -> None:
@@ -276,7 +303,7 @@ class Artwork:
         reference = (entry or {}).get('tmdb')
         if not reference:
             return None
-        file = self._folder / f"{reference.replace('/', '-')}-details.json"
+        file = self._details_file(reference)
         kept = self._read_details(file)
         if kept and kept.get('tmdb') == reference and self._clock() - kept.get('fetched', 0) < DETAILS_MAX_AGE_SECONDS:
             return kept
@@ -294,7 +321,42 @@ class Artwork:
             temporary = file.with_suffix('.tmp')
             temporary.write_text(json.dumps(details, indent=1, sort_keys=True), encoding='utf-8')
             os.replace(temporary, file)
+            self._details[reference] = details
             return details
+
+    def facts(self, title: str, hint: Hint) -> Facts | None:
+        """What the saved match and details say about one programme (hint: the programme's own details), without
+        asking TMDB: None without a match, and for a programme that does not look like the movie it matched"""
+        entry = self._entries.get(normalise(title)) or {}
+        reference = entry.get('tmdb')
+        chosen = entry.get('source') == 'user'
+        if not reference or (hint.skipped and not chosen):
+            return None
+        movie = reference.startswith('movie/')
+        if movie and (hint.episodic or (hint.minutes < MOVIE_MINUTES and not chosen)):
+            return None  # a short or numbered programme with a movie's title: likely a different thing
+        details = self._kept_details(reference)
+        year = str(entry.get('year') or '')
+        return Facts(movie=movie, year=int(year) if movie and year.isdigit() else None,
+                     genres=tuple(g for g in details.get('genres') or () if isinstance(g, str)),
+                     overview=details.get('overview') or '', backdrop=bool(entry.get('backdrop_path')))
+
+    def _kept_details(self, reference: str) -> dict:
+        """The details kept on disk for a show or movie, read once, or {}"""
+        if reference not in self._details:
+            self._details[reference] = self._read_details(self._details_file(reference))
+        details = self._details[reference] or {}
+        return details if details.get('tmdb') == reference else {}
+
+    async def prepare(self, titles: Mapping[str, Hint]) -> None:
+        """Look up the match and details of every title (title: what the guide says about it) that are not kept
+        yet or are old, so that facts can answer for them"""
+        for title, hint in titles.items():
+            if not hint.skipped:
+                await self.details(title, hint)
+
+    def _details_file(self, reference: str) -> Path:
+        return self._folder / f"{reference.replace('/', '-')}-details.json"
 
     @staticmethod
     def _read_details(file: Path) -> dict | None:
@@ -495,8 +557,7 @@ def guide_hints(guide, recordings) -> dict[str, Hint]:
         key = normalise(title or '')
         if not key:
             return
-        minutes = max(0, ((end or 0) - (start or 0)) // 60000)
-        hint = Hint(genre or '', bool(_positive(season) or _positive(episode)), minutes)
+        hint = programme_hint(genre, season, episode, start, end)
         hints[key] = hints[key].merge(hint) if key in hints else hint
 
     if guide is not None:

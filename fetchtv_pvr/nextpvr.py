@@ -23,6 +23,7 @@ from pathlib import Path
 from aiohttp import web
 
 from fetchtv_pvr import __version__
+from fetchtv_pvr.artwork import Artwork, Facts, programme_hint
 from fetchtv_pvr.config import Settings
 from fetchtv_pvr.fetch import FetchError, FetchService, now_ms
 from fetchtv_pvr.guide import RATINGS
@@ -246,14 +247,19 @@ class NextPvr:
         programme = next((p for p in guide.programmes(channel.epg_id) if str(p.program_id) == program_id), None)
         return (channel, programme) if programme is not None else (None, None)
 
-    def listing_json(self, channel: LineupChannel, programme, scheduled: dict) -> dict:
+    def listing_json(self, channel: LineupChannel, programme, scheduled: dict, artwork: Artwork | None = None) -> dict:
         recording = scheduled.get(str(programme.program_id))
         rating = RATINGS.get(programme.rating) if isinstance(programme.rating, int) else None
+        hint = programme_hint(programme.genre, programme.series_no, programme.episode_no, programme.start,
+                              programme.end)
+        facts = (artwork.facts(programme.title, hint) if artwork is not None and programme.title else None) or Facts()
         data = {'id': self.event_number(channel.channel_id, programme.program_id), 'name': programme.title,
-                'description': programme.synopsis or '', 'subtitle': programme.episode_title or None,
-                'genres': [programme.genre] if programme.genre else [], 'firstrun': True,
+                'description': programme.synopsis or facts.overview, 'subtitle': programme.episode_title or None,
+                'genres': facts.genres_with(programme.genre), 'firstrun': True,
                 'start': programme.start // 1000, 'end': programme.end // 1000, 'rating': rating or '',
                 'season': _number(programme.series_no), 'episode': _number(programme.episode_no)}
+        if facts.year:
+            data['year'] = facts.year
         if recording is not None:
             data['recordingStatus'] = self.status(recording)
             data['recordingId'] = self.ids.number('recording', recording.id)
@@ -289,14 +295,17 @@ class NextPvr:
             return self.ids.number('recurring', link)
         return 0
 
-    def recording_json(self, recording) -> dict:
+    def recording_json(self, recording, artwork: Artwork | None = None) -> dict:
+        hint = programme_hint('', recording.season, recording.episode, recording.program_start,
+                              recording.program_end)
+        facts = (artwork.facts(recording.name, hint) if artwork is not None and recording.name else None) or Facts()
         start = (recording.program_start or recording.record_start) // 1000
         end = (recording.program_end or recording.record_end) // 1000
         lead = max(0, (recording.program_start - recording.record_start) // 60000) if recording.record_start else 0
         lag = max(0, (recording.record_end - recording.program_end) // 60000) if recording.record_end else 0
         recurring = self.series_number(recording)
-        return {'id': self.ids.number('recording', recording.id), 'name': recording.name or '',
-                'desc': recording.description or '', 'subtitle': recording.episode_title or None,
+        data = {'id': self.ids.number('recording', recording.id), 'name': recording.name or '',
+                'desc': recording.description or facts.overview, 'subtitle': recording.episode_title or None,
                 'startTime': start, 'duration': max(0, end - start), 'season': _number(recording.season),
                 'episode': _number(recording.episode),
                 'epgEventId': self.event_number(recording.channel_id, recording.program_id),
@@ -304,7 +313,10 @@ class NextPvr:
                 'channelId': self.channel_id_for(recording.channel_id), 'prePadding': lead,
                 'postPadding': lag, 'file': f'{recording.id}.ts', 'playbackPosition': 0,
                 'played': bool(recording.view_count), 'recurring': bool(recurring), 'recurringParent': recurring,
-                'firstrun': True, 'size': recording.size or 0}
+                'firstrun': True, 'size': recording.size or 0, 'genres': facts.genres_with(None)}
+        if facts.year:
+            data['year'] = facts.year
+        return data
 
     def find_recording(self, number):
         key = self.ids.key('recording', number)
@@ -393,7 +405,14 @@ async def channel_show_artwork(_api, request: web.Request, query) -> web.StreamR
     return await send_artwork(request, query.get('name', ''), 'poster')
 
 
-def channel_listings(api: NextPvr, _request, query) -> web.Response:
+def _artwork(request: web.Request) -> Artwork | None:
+    """The TMDB artwork, if configured: its saved matches add genres, years and descriptions"""
+    from fetchtv_pvr.web import ARTWORK  # web imports this module to add its routes
+
+    return request.app.get(ARTWORK)
+
+
+def channel_listings(api: NextPvr, request: web.Request, query) -> web.Response:
     channel = api.channel_by_number(query.get('channel_id'))
     guide = api.fetch.guide()
     if channel is None:
@@ -403,12 +422,13 @@ def channel_listings(api: NextPvr, _request, query) -> web.Response:
     start = _int(query.get('start'), 0) * 1000
     end = _int(query.get('end'), 0) * 1000 or 2**62
     scheduled = {str(r.program_id): r for r in api.recordings() if api.status(r) != 'ready'}
-    listings = [api.listing_json(channel, p, scheduled) for p in guide.programmes(channel.epg_id)
+    artwork = _artwork(request)
+    listings = [api.listing_json(channel, p, scheduled, artwork) for p in guide.programmes(channel.epg_id)
                 if p.end > start and p.start < end]
     return ok(listings=listings)
 
 
-def recording_list(api: NextPvr, _request, query) -> web.Response:
+def recording_list(api: NextPvr, request: web.Request, query) -> web.Response:
     wanted = query.get('filter', 'all').lower()
     recordings = api.recordings()
     if 'recording_id' in query:
@@ -417,7 +437,8 @@ def recording_list(api: NextPvr, _request, query) -> web.Response:
     elif wanted != 'all':  # 'ready' is finished ones only: the box gives no size until a recording ends
         recordings = [r for r in recordings if api.status(r) == wanted]
     recordings.sort(key=lambda r: r.program_start or r.record_start or 0)
-    return ok(recordings=[api.recording_json(r) for r in recordings])
+    artwork = _artwork(request)
+    return ok(recordings=[api.recording_json(r, artwork) for r in recordings])
 
 
 def recording_last_updated(api: NextPvr, _request, _query) -> web.Response:

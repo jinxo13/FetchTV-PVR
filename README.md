@@ -93,6 +93,16 @@ item's images there after a correction. `/artwork/details?title=…` gives what 
 movie as JSON (overview, genres, TMDB rating, seasons, network, first and last aired), kept for a week; FetchTVWeb
 shows it. Titles are sent to TMDB; nothing else is.
 
+The server also looks up every title in the guide and the recordings in the background (its match and its details),
+whenever either changes, and Jellyfin gets more about each programme, in tuner mode (the XMLTV guide) and in NextPVR
+mode (guide listings and recordings). Fetch's guide never marks movies: a programme that matches a TMDB movie gets the
+genre "Movie", so Jellyfin files it under movies, and the movie's year. That needs a programme without season or
+episode numbers that runs at least 75 minutes, unless the match was chosen on the Artwork page. TMDB's genres follow
+the guide's own (its "Kids" genre files a show under kids), and TMDB's overview of the show or movie is used when
+Fetch has no description. The XMLTV guide also gives a wide picture when TMDB has one. The guide and the listings use
+only what is already kept, so they never wait for TMDB. TMDB's score is not passed on: Jellyfin's XMLTV reader does
+not read star ratings, and its NextPVR plugin has no field for one.
+
 ### Plex
 
 Settings → Live TV & DVR → **Set up Plex DVR**. Plex should find the tuner; if not, choose to enter its address

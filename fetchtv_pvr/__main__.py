@@ -46,7 +46,8 @@ async def serve(settings: Settings, fetch: FetchService | None = None, stop: asy
         if nextpvr is not None and settings.nextpvr_pin == '0000':
             logger.warning('The NextPVR backend uses the default PIN 0000: set NEXTPVR_PIN, because its '
                            'clients can delete any recording on the box')
-        runner = web.AppRunner(create_app(settings, fetch, live, channels, nextpvr, artwork), access_log=None)
+        runner = web.AppRunner(create_app(settings, fetch, live, channels, nextpvr, artwork,
+                                          prepare=True), access_log=None)
         await runner.setup()
         await web.TCPSite(runner, settings.host, settings.port).start()
         if settings.hdhomerun and settings.discovery:
