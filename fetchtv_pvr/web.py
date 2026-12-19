@@ -7,6 +7,7 @@ import ipaddress
 import logging
 import re
 import time
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
@@ -14,7 +15,7 @@ from zoneinfo import ZoneInfo
 from aiohttp import web
 
 from fetchtv_pvr import __version__, nextpvr as nextpvr_api
-from fetchtv_pvr.artwork import SKIP_GENRES, TMDB_SITE, Artwork, ArtworkError, Hint, guide_hints, normalise, tmdb_link
+from fetchtv_pvr.artwork import SKIP_GENRES, Artwork, ArtworkError, Hint, guide_hints, normalise, tmdb_link
 from fetchtv_pvr.config import Settings
 from fetchtv_pvr.discovery import device_id, direct_url
 from fetchtv_pvr.fetch import BookingFailed, FetchError, FetchService, now_ms
@@ -43,7 +44,7 @@ HINTS_CACHE = web.AppKey('hints_cache', dict)
 ARTWORK_PAGE_ROWS = 200
 ARTWORK_PATH = '/artwork'
 ARTWORK_SEARCH_ROWS = 20
-ARTWORK_OVERVIEW_CHARACTERS = 300
+ARTWORK_SCRIPT = Path(__file__).parent / 'static' / 'artwork.js'
 TMDB_NOTICE = 'This product uses the TMDB API but is not endorsed or certified by TMDB.'
 
 
@@ -278,151 +279,115 @@ async def artwork_page(request: web.Request) -> web.Response:
 
 
 async def artwork_change(request: web.Request) -> web.StreamResponse:
-    """A correction from the artwork page: use a TMDB show or movie, no picture, or search again"""
+    """A choice from the artwork page's dialog: a TMDB show or movie, no picture, or back to the automatic match"""
     origin = request.headers.get('Origin')
     if origin and urlsplit(origin).netloc != urlsplit(base_url(request)).netloc:
         raise web.HTTPForbidden(text='Changes come from this server\'s own page')
     form = await request.post()
     title, action = str(form.get('title', '')).strip(), form.get('action')
+    shown = str(form.get('q', ''))  # the page's filter, kept after the change
     artwork = request.app[ARTWORK]
     if not normalise(title):
-        return _artwork_page(request, '', 'Give the title as the guide shows it.', status=400)
+        raise web.HTTPBadRequest(text='No title')
     if action == 'set':
         try:
             await artwork.set_match(title, str(form.get('reference', '')))
         except ArtworkError as error:
-            return _artwork_page(request, title, str(error), status=400)
+            return _artwork_page(request, shown, str(error), status=400)
     elif action == 'none':
         artwork.set_none(title)
-    elif action == 'search':
+    elif action == 'automatic':
         artwork.forget(title)
     else:
         raise web.HTTPBadRequest(text='Unknown action')
-    raise web.HTTPSeeOther('/artwork?' + urlencode({'q': title}))
+    raise web.HTTPSeeOther(ARTWORK_PATH + ('?' + urlencode({'q': shown}) if shown else ''))
+
+
+async def artwork_search(request: web.Request) -> web.Response:
+    """TMDB's shows and movies for the dialog on the artwork page"""
+    try:
+        results = await request.app[ARTWORK].search(request.query.get('q', ''))
+    except ArtworkError as error:
+        return web.json_response({'error': str(error)}, status=502)
+    return web.json_response({'results': results[:ARTWORK_SEARCH_ROWS]})
+
+
+async def artwork_script(_request: web.Request) -> web.Response:
+    script = await asyncio.to_thread(ARTWORK_SCRIPT.read_bytes)
+    return web.Response(body=script, content_type='text/javascript', charset='utf-8',
+                        headers={'Cache-Control': 'no-cache'})
 
 
 ARTWORK_STYLE = """<style>body{font-family:system-ui,sans-serif;margin:2rem;max-width:72rem}
 table{border-collapse:collapse}
 td,th{padding:.3rem .8rem;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}
-img{width:60px}input[type=text]{width:18rem}.error{color:#b00020}.overview{max-width:36rem;color:#444}
-.current{background:#eef6ee}</style>"""
-
-
-def _artwork_html(heading: str, body: str, status: int = 200, images: str = '') -> web.Response:
-    page = f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>{html.escape(heading)}</title>
-{ARTWORK_STYLE}
-</head><body>
-{body}
-<p><small>{TMDB_NOTICE}</small></p>
-</body></html>"""
-    response = web.Response(text=page, content_type=HTML_CONTENT_TYPE, status=status)
-    response.headers['Content-Security-Policy'] = (f"default-src 'none'; style-src 'unsafe-inline'; "
-                                                   f"img-src 'self'{' ' + images if images else ''}; "
-                                                   "form-action 'self'")
-    return response
+img{width:60px}input[type=text]{width:18rem}.error{color:#b00020}
+dialog{width:min(48rem,90vw);height:85vh;padding:1rem 1.5rem}dialog[open]{display:flex;flex-direction:column}
+dialog h2{margin-top:0}#results{list-style:none;padding:0;margin:.5rem 0;overflow:auto;flex:1}
+#results li{display:flex;gap:1rem;align-items:flex-start;padding:.5rem 0;border-bottom:1px solid #ddd}
+#results li img{width:70px;flex:none}#results li div{flex:1}#results p{margin:.2rem 0;color:#444}
+#status:empty{display:none}.chosen{background:#eef6ee}.footer{display:flex;gap:.5rem;justify-content:flex-end}</style>"""
 
 
 def _artwork_page(request: web.Request, query: str, error: str = '', status: int = 200) -> web.Response:
-    entries = request.app[ARTWORK].entries()
+    artwork = request.app[ARTWORK]
+    entries = artwork.entries()
     wanted = normalise(query)
     shown = [e for e in entries if wanted in e['key']][:ARTWORK_PAGE_ROWS]
     rows = ''.join(_artwork_row(e) for e in shown) or '<tr><td colspan="4">Nothing yet</td></tr>'
     message = f'<p class="error">{html.escape(error)}</p>' if error else ''
-    body = f"""<p><a href="/">Back</a></p>
+    filter_value = html.escape(query)
+    page = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Artwork</title>
+{ARTWORK_STYLE}
+<script src="{ARTWORK_PATH}/artwork.js" defer></script>
+</head><body>
+<p><a href="/">Back</a></p>
 <h1>Artwork</h1>
-<p>Pictures come from TMDB, matched by title the first time a client asks for one. To correct a match, choose
-<b>Find on TMDB</b> and pick the right show or movie from the results, or paste the address of its page on
-<a href="https://www.themoviedb.org/">themoviedb.org</a> and choose <b>Use this</b>; <b>No picture</b> shows none;
-<b>Search again</b> forgets the match. Corrections are kept for good.
-Jellyfin keeps its own copy of a picture: after a correction, refresh that item's images in Jellyfin.</p>
+<p>Pictures come from TMDB, matched by title the first time a client asks for one. If a picture is wrong, choose
+<b>Search TMDB</b> and pick the right show or movie. Your choices are kept for good. Jellyfin keeps its own copy
+of a picture: after a change, refresh that item's images in Jellyfin.</p>
 {message}
-<form method="get" action="/artwork"><input type="text" name="q" value="{html.escape(query)}"
- placeholder="Find a title"> <button>Find</button> ({len(shown)} of {len(entries)} titles)</form>
-<h2>Add a correction</h2>
-<form method="get" action="/artwork/search"><input type="text" name="title"
- placeholder="Title, as the guide shows it" value="{html.escape(query)}"> <button>Find on TMDB</button></form>
-<form method="post" action="/artwork"><input type="text" name="title" placeholder="Title, as the guide shows it"
- value="{html.escape(query)}"> <input type="text" name="reference" placeholder="TMDB link">
- <button name="action" value="set">Use this</button> <button name="action" value="none">No picture</button></form>
-<h2>Titles</h2>
-<table><tr><th></th><th>Title</th><th>Match</th><th>Change</th></tr>{rows}</table>"""
-    return _artwork_html('Artwork', body, status)
-
-
-async def artwork_search(request: web.Request) -> web.Response:
-    """TMDB's shows and movies for a title, each with a button to use it"""
-    artwork = request.app[ARTWORK]
-    title = request.query.get('title', '').strip()
-    query = request.query.get('q', '').strip() or title
-    if not normalise(title):
-        raise web.HTTPSeeOther(ARTWORK_PATH)
-    error = ''
-    try:
-        results = (await artwork.search(query))[:ARTWORK_SEARCH_ROWS]
-    except ArtworkError as failure:
-        results, error = [], str(failure)
-    current = (artwork.entry(title) or {}).get('tmdb')
-    rows = ''.join(_search_row(title, item, item['tmdb'] == current) for item in results)
-    if not rows:
-        rows = f'<tr><td colspan="4">{"Nothing found" if not error else "No results"}</td></tr>'
-    message = f'<p class="error">{html.escape(error)}</p>' if error else ''
-    escaped = html.escape(title)
-    body = f"""<p><a href="/artwork?{html.escape(urlencode({'q': title}))}">Back to Artwork</a></p>
-<h1>Find on TMDB: {escaped}</h1>
-<p>Choose <b>Use this</b> on the show or movie that is this title. If it is not here, search with other words
-(a shorter title, or the original title), or choose <b>No picture</b>.</p>
-{message}
-<form method="get" action="/artwork/search"><input type="hidden" name="title" value="{escaped}">
-<input type="text" name="q" value="{html.escape(query)}" placeholder="Search TMDB"> <button>Search</button></form>
-<form method="post" action="/artwork"><input type="hidden" name="title" value="{escaped}">
-<button name="action" value="none">No picture</button></form>
-<table><tr><th></th><th>Show or movie</th><th>About</th><th></th></tr>{rows}</table>"""
-    return _artwork_html(f'Find on TMDB: {title}', body, images=artwork.images_origin)
-
-
-def _search_row(title: str, item: dict, current: bool) -> str:
-    picture = (f'<img loading="lazy" alt="" src="{html.escape(item["thumbnail"])}">' if item.get('thumbnail')
-               else '')
-    kind = 'Show' if item['media'] == 'tv' else 'Movie'
-    year = f" ({html.escape(item['year'])})" if item.get('year') else ''
-    original = item.get('original', '')
-    also = (f'<br><small>{html.escape(original)}</small>' if original and normalise(original) != normalise(item['name'])
-            else '')
-    link = html.escape(f"{TMDB_SITE}/{item['tmdb']}")
-    name = f'<a href="{link}">{html.escape(item["name"])}{year}</a> <small>{kind}</small>{also}'
-    overview = item.get('overview', '')
-    if len(overview) > ARTWORK_OVERVIEW_CHARACTERS:
-        overview = overview[:ARTWORK_OVERVIEW_CHARACTERS].rsplit(' ', 1)[0] + '…'
-    if current:
-        choose_it = '<b>In use</b>'
-    else:
-        choose_it = (f'<form method="post" action="/artwork"><input type="hidden" name="title" '
-                     f'value="{html.escape(title)}"><input type="hidden" name="reference" '
-                     f'value="{html.escape(item["tmdb"])}"><button name="action" value="set">Use this</button></form>')
-    marker = ' class="current"' if current else ''
-    return (f'<tr{marker}><td>{picture}</td><td>{name}</td><td class="overview">{html.escape(overview)}</td>'
-            f'<td>{choose_it}</td></tr>')
+<form method="get" action="{ARTWORK_PATH}"><input type="text" name="q" value="{filter_value}"
+ placeholder="Filter titles"> <button>Filter</button> ({len(shown)} of {len(entries)} titles)</form>
+<table><tr><th></th><th>Title</th><th>Picture from</th><th></th></tr>{rows}</table>
+<dialog id="pick" aria-labelledby="pick-heading">
+<h2 id="pick-heading">Search TMDB</h2>
+<form id="search"><input type="text" name="q" aria-label="Search TMDB"> <button>Search</button></form>
+<p id="status" role="status"></p>
+<ul id="results"></ul>
+<form method="post" action="{ARTWORK_PATH}" class="footer"><input type="hidden" name="title">
+<input type="hidden" name="q" value="{filter_value}">
+<button name="action" value="automatic" id="automatic">Back to the automatic match</button>
+<button name="action" value="none">No picture</button>
+<button type="button" id="close">Close</button></form>
+</dialog>
+<p><small>{TMDB_NOTICE}</small></p>
+</body></html>"""
+    response = web.Response(text=page, content_type=HTML_CONTENT_TYPE, status=status)
+    response.headers['Content-Security-Policy'] = (
+        f"default-src 'none'; style-src 'unsafe-inline'; img-src 'self' {artwork.images_origin}; "
+        "script-src 'self'; connect-src 'self'; form-action 'self'")
+    return response
 
 
 def _artwork_row(entry: dict) -> str:
-    title = html.escape(entry.get('title', ''))
+    title = entry.get('title', '')
     link = tmdb_link(entry)
     if link:
         year = f" ({html.escape(entry['year'])})" if entry.get('year') else ''
         match = f'<a href="{html.escape(link)}">{html.escape(entry.get("name", ""))}{year}</a>'
-        picture = (f'<img loading="lazy" alt="" src="/artwork/poster?'
-                   f'{html.escape(urlencode({"title": entry.get("title", ""), "v": entry["tmdb"]}))}">')
+        picture = (f'<img loading="lazy" alt="" src="{ARTWORK_PATH}/poster?'
+                   f'{html.escape(urlencode({"title": title, "v": entry["tmdb"]}))}">')
     else:
         match, picture = 'No picture', ''
-    if entry.get('source') == 'user':
+    chosen = entry.get('source') == 'user'
+    if chosen:
         match += ' <small>(your choice)</small>'
-    search = f'<a href="/artwork/search?{html.escape(urlencode({"title": entry.get("title", "")}))}">Find on TMDB</a>'
-    change = (f'{search}<form method="post" action="/artwork"><input type="hidden" name="title" value="{title}">'
-              '<input type="text" name="reference" placeholder="TMDB link"> '
-              '<button name="action" value="set">Use this</button> <button name="action" value="none">No picture'
-              '</button> <button name="action" value="search">Search again</button></form>')
-    return f'<tr><td>{picture}</td><td>{title}</td><td>{match}</td><td>{change}</td></tr>'
+    button = (f'<button type="button" class="pick" data-title="{html.escape(title)}" '
+              f'data-tmdb="{html.escape(entry.get("tmdb") or "")}" data-chosen="{"yes" if chosen else ""}">'
+              'Search TMDB</button>')
+    return f'<tr><td>{picture}</td><td>{html.escape(title)}</td><td>{match}</td><td>{button}</td></tr>'
 
 
 # ---- status ----
@@ -543,7 +508,8 @@ def create_app(settings: Settings, fetch: FetchService, live: LiveManager, chann
         app.add_routes([
             web.get(ARTWORK_PATH, artwork_page),
             web.post(ARTWORK_PATH, artwork_change),
-            web.get('/artwork/search', artwork_search),
+            web.get(ARTWORK_PATH + '/search.json', artwork_search),
+            web.get(ARTWORK_PATH + '/artwork.js', artwork_script),
             web.get('/artwork/{kind:poster|landscape}', artwork_image),
         ])
     if settings.hdhomerun:

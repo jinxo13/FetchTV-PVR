@@ -26,6 +26,9 @@ version = {attr = "fetchtv_pvr.__version__"}
 [tool.setuptools.packages.find]
 include = ["fetchtv_pvr*"]
 
+[tool.setuptools.package-data]
+fetchtv_pvr = ["static/*"]
+
 [tool.ruff]
 line-length = 120
 target-version = "py312"
