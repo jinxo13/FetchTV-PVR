@@ -22,6 +22,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -31,6 +32,8 @@ TMDB_API = 'https://api.themoviedb.org/3'
 TMDB_IMAGES = 'https://image.tmdb.org/t/p/'
 TMDB_SITE = 'https://www.themoviedb.org'
 KINDS = {'poster': ('poster_path', 'w500'), 'landscape': ('backdrop_path', 'w780')}
+THUMBNAIL_SIZE = 'w154'  # posters shown on the artwork page's search results
+IMAGE_PATH = re.compile(r'/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp)')
 SKIP_GENRES = frozenset({'news', 'sports'})  # generic titles ("10 News", "NBL"): a match would be a guess
 MOVIE_MINUTES = 75  # a programme this long without season or episode numbers is probably a movie
 NOT_FOUND_RETRY_SECONDS = 30 * 86400  # look again for a title TMDB did not have
@@ -267,6 +270,32 @@ class Artwork:
         self._failed.pop(normalise(title), None)
         if self._entries.pop(normalise(title), None) is not None:
             self._save()
+
+    async def search(self, query: str) -> list[dict]:
+        """TMDB's shows and movies for a search on the artwork page, as TMDB ranks them"""
+        if not normalise(query):
+            return []
+        found = []
+        for item in await self._search(query.strip()):
+            if item.get('media_type') not in ('tv', 'movie') or not isinstance(item.get('id'), int):
+                continue
+            poster = item.get('poster_path')
+            found.append({'tmdb': f"{item['media_type']}/{item['id']}", 'media': item['media_type'],
+                          'name': item.get('name') or item.get('title') or '', 'year': _year(item),
+                          'original': item.get('original_name') or item.get('original_title') or '',
+                          'overview': item.get('overview') or '',
+                          'thumbnail': self.thumbnail(poster) if poster else None})
+        return found
+
+    def thumbnail(self, path: str) -> str | None:
+        """The address of a small copy of a TMDB poster, for a browser to load"""
+        return self._images + THUMBNAIL_SIZE + path if IMAGE_PATH.fullmatch(path or '') else None
+
+    @property
+    def images_origin(self) -> str:
+        """Where TMDB's pictures are served from (for the page's Content-Security-Policy)"""
+        parts = urlsplit(self._images)
+        return f'{parts.scheme}://{parts.netloc}'
 
     # ---- TMDB ----
     async def _search(self, title: str) -> list[dict]:

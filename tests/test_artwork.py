@@ -371,6 +371,47 @@ class ArtworkWebTests(AioHTTPTestCase):
         await self.client.post('/artwork', data={'title': 'Body Of Lies', 'action': 'search'})
         self.assertIsNone(self.art.entry('Body Of Lies'))
 
+    async def test_searching_tmdb_from_the_page(self):
+        self.tmdb.results['Body Of Lies'] = [result('tv', 1, 'Body Of Lies')]
+        await self.client.get('/artwork/poster', params={'title': 'Body Of Lies'})
+        page = await (await self.client.get('/artwork')).text()
+        self.assertIn('href="/artwork/search?title=Body+Of+Lies">Find on TMDB</a>', page)
+
+        movie = {**result('movie', 12113, 'Body of Lies', year='2008', poster='/abc.jpg'),
+                 'original_title': 'Corps de mensonges', 'overview': 'A CIA agent <b>tracks</b> ' + 'x ' * 200}
+        person = {'media_type': 'person', 'id': 7, 'name': 'Someone'}
+        self.tmdb.results['body lies'] = [movie, result('tv', 1, 'Body Of Lies', poster=None), person,
+                                          {**result('tv', 9, 'Odd', poster='../x.jpg')}]
+        response = await self.client.get('/artwork/search', params={'title': 'Body Of Lies', 'q': 'body lies'})
+        self.assertEqual(response.status, 200)
+        page = await response.text()
+        policy = response.headers['Content-Security-Policy']
+        self.assertIn(f"img-src 'self' {self.art.images_origin};", policy)
+        self.assertIn(f'src="{self.tmdb.server.make_url("/img/")}w154/abc.jpg"', page)
+        self.assertNotIn('../x.jpg', page)
+        self.assertIn('Body of Lies (2008)</a> <small>Movie</small><br><small>Corps de mensonges</small>', page)
+        self.assertIn('A CIA agent &lt;b&gt;tracks&lt;/b&gt;', page)
+        self.assertIn('…', page)
+        self.assertNotIn('Someone', page)
+        self.assertIn('name="reference" value="movie/12113"', page)
+        self.assertIn('<b>In use</b>', page)  # the current match, tv/1
+        self.assertEqual(page.count('value="set">Use this'), 2)
+
+        self.tmdb.details['movie/12113'] = movie
+        await self.client.post('/artwork', data={'title': 'Body Of Lies', 'action': 'set', 'reference': 'movie/12113'})
+        self.assertEqual(self.art.entry('Body Of Lies')['tmdb'], 'movie/12113')
+
+    async def test_searching_tmdb_without_a_query_or_an_answer(self):
+        response = await self.client.get('/artwork/search', params={'title': ' '}, allow_redirects=False)
+        self.assertEqual((response.status, response.headers['Location']), (303, '/artwork'))
+        page = await (await self.client.get('/artwork/search', params={'title': 'Nothing Like It'})).text()
+        self.assertIn('Nothing found', page)
+        self.assertEqual(self.tmdb.searches, ['Nothing Like It'])  # the title itself when no query is given
+        self.tmdb.fail = True
+        page = await (await self.client.get('/artwork/search', params={'title': 'X'})).text()
+        self.assertIn('TMDB answered HTTP 503', page)
+        self.assertEqual(await self.art.search('  '), [])
+
     async def test_bad_corrections(self):
         response = await self.client.post('/artwork', data={'title': 'X', 'action': 'set', 'reference': 'nope'})
         self.assertEqual(response.status, 400)
