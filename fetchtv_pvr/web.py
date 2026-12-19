@@ -305,8 +305,9 @@ async def artwork_change(request: web.Request) -> web.StreamResponse:
 
 async def artwork_search(request: web.Request) -> web.Response:
     """TMDB's shows and movies for the dialog on the artwork page"""
+    hint = _hints(request.app).get(normalise(request.query.get('title', '')))
     try:
-        results = await request.app[ARTWORK].search(request.query.get('q', ''))
+        results = await request.app[ARTWORK].search(request.query.get('q', ''), hint)
     except ArtworkError as error:
         return web.json_response({'error': str(error)}, status=502)
     return web.json_response({'results': results[:ARTWORK_SEARCH_ROWS]})

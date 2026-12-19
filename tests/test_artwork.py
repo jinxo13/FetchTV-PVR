@@ -8,8 +8,8 @@ from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
 from fetchtv_pvr.artwork import (ERROR_RETRY_SECONDS, NOT_FOUND_RETRY_SECONDS, Artwork, ArtworkError, Hint, choose,
-                                 loose, without_prefix,
-                                 guide_hints, normalise, parse_reference, tmdb_link)
+                                 guide_hints, likeness, loose, normalise, parse_reference, shorter_queries, tmdb_link,
+                                 without_prefix)
 from fetchtv_pvr.config import Settings
 from fetchtv_pvr.guide import Guide
 from fetchtv_pvr.web import create_app
@@ -155,6 +155,26 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(hints['octopussy'].media, 'movie')
         self.assertEqual(guide_hints(None, []), {})
 
+    def test_likeness(self):
+        self.assertEqual(likeness('Friends', 'Friends'), 100)
+        self.assertEqual(likeness('Neighbours', 'The Neighbors'), 100)  # the loose comparison's clean-up
+        self.assertEqual(likeness('Dangerman', 'Danger Man'), 100)
+        self.assertGreater(likeness('Friends', 'Best Friends'), likeness('Friends', 'Thomas & Friends'))
+        self.assertGreater(likeness('Friends', 'Thomas & Friends'), likeness('Friends', 'Seinfeld'))
+        long_title = 'Lego Masters Grand Masters of The Galaxy'
+        self.assertGreater(likeness(long_title, 'LEGO Masters'), likeness(long_title, 'Masters of the Universe'))
+        self.assertEqual(likeness('', 'Friends'), 0)
+        self.assertEqual(likeness('Friends', '!!'), 0)
+
+    def test_shorter_queries(self):
+        self.assertEqual(shorter_queries('Lego Masters Grand Masters of The Galaxy'),
+                         ['Lego Masters Grand', 'Lego Masters'])
+        self.assertEqual(shorter_queries("Agatha Christie's Murder On The Orient Express"),
+                         ['Murder On The Orient Express', "Agatha Christie's Murder", "Agatha Christie's"])
+        self.assertEqual(shorter_queries('Star Trek: Discovery'), ['Star Trek'])
+        self.assertEqual(shorter_queries('Bluey'), [])
+        self.assertEqual(shorter_queries(''), [])
+
     def test_tmdb_link(self):
         self.assertEqual(tmdb_link({'tmdb': 'tv/5'}), 'https://www.themoviedb.org/tv/5')
         self.assertIsNone(tmdb_link({'tmdb': None}))
@@ -264,6 +284,39 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
         self.tmdb.details['tv/5'] = result('tv', 5, 'Speedweek')
         await self.art.set_match('Speedweek', 'tv/5')
         self.assertIsNotNone(await self.art.image('Speedweek', 'poster', Hint('Sports')))
+
+    async def test_search_ranks_the_likeliest_first(self):
+        self.tmdb.results['Friends'] = [result('tv', 1, 'Thomas & Friends', popularity=50),
+                                        result('tv', 2, 'Friends', popularity=40),
+                                        result('movie', 3, 'Friends', popularity=60),
+                                        {**result('tv', 4, 'Amis', popularity=1), 'original_name': 'Friends'}]
+        found = await self.art.search('Friends')
+        self.assertEqual([(r['tmdb'], r['match']) for r in found][:3], [('movie/3', 100), ('tv/2', 100), ('tv/4', 100)])
+        self.assertEqual(found[-1]['tmdb'], 'tv/1')
+        self.assertNotIn('_popularity', found[0])
+        found = await self.art.search('Friends', Hint(episodic=True))  # the guide says a show: shows first on a tie
+        self.assertEqual([r['tmdb'] for r in found][:3], ['tv/2', 'tv/4', 'movie/3'])
+        self.assertEqual(self.tmdb.searches, ['Friends', 'Friends'])  # a close match: no shorter searches
+
+    async def test_exact_matches_stay_at_the_top(self):
+        self.tmdb.results['Neighbours'] = [result('tv', 1, 'Bad Neighbours', popularity=90),
+                                           result('tv', 2, 'The Neighbors', popularity=80),
+                                           result('movie', 3, 'Neighbours', popularity=1),
+                                           result('tv', 4, 'Neighbours!', popularity=5)]
+        # the guide says a show, and the shows are more popular: the exact titles still come first, strict ones
+        # before the loose one, then the rest
+        found = await self.art.search('Neighbours', Hint(episodic=True))
+        self.assertEqual([r['tmdb'] for r in found], ['tv/4', 'movie/3', 'tv/2', 'tv/1'])
+        self.assertEqual([r['match'] for r in found][:3], [100, 100, 100])
+
+    async def test_search_tries_shorter_forms_when_nothing_is_close(self):
+        title = 'Lego Masters Grand Masters of The Galaxy'
+        self.tmdb.results[title] = [result('tv', 9, 'Masters of the Universe')]
+        self.tmdb.results['Lego Masters'] = [result('tv', 5, 'LEGO Masters'),
+                                             result('tv', 9, 'Masters of the Universe')]
+        found = await self.art.search(title)
+        self.assertEqual(self.tmdb.searches, [title, 'Lego Masters Grand', 'Lego Masters'])
+        self.assertEqual([r['tmdb'] for r in found], ['tv/5', 'tv/9'])  # merged, each once, the likeliest first
 
     async def test_a_read_access_token_is_sent_as_a_bearer(self):
         art = self.tmdb.artwork(Path(self.folder.name) / 'other', key=TOKEN)
@@ -394,7 +447,8 @@ class ArtworkWebTests(AioHTTPTestCase):
         self.assertEqual([r['tmdb'] for r in found], ['movie/12113', 'tv/1', 'tv/9'])
         self.assertEqual(found[0], {'tmdb': 'movie/12113', 'media': 'movie', 'name': 'Body of Lies', 'year': '2008',
                                     'original': 'Corps de mensonges', 'overview': 'A CIA agent.',
-                                    'thumbnail': f'{self.tmdb.server.make_url("/img/")}w154/abc.jpg'})
+                                    'thumbnail': f'{self.tmdb.server.make_url("/img/")}w154/abc.jpg',
+                                    'match': likeness('body lies', 'Body of Lies')})
         self.assertIsNone(found[1]['thumbnail'])
         self.assertIsNone(found[2]['thumbnail'])  # not a TMDB image path
         self.assertEqual((await (await self.client.get('/artwork/search.json')).json())['results'], [])

@@ -42,7 +42,7 @@ function resultItem(item, title, current, filter) {
 
   const about = element('div');
   const heading = element('strong', item.name + (item.year ? ` (${item.year})` : ''));
-  about.append(heading, ' ', element('small', item.media === 'tv' ? 'Show' : 'Movie'));
+  about.append(heading, ' ', element('small', `${item.media === 'tv' ? 'Show' : 'Movie'} · ${item.match}% match`));
   if (item.original && item.original.toLowerCase() !== item.name.toLowerCase()) {
     about.append(element('p', item.original));
   }
@@ -80,7 +80,7 @@ function setUp() {
     results.replaceChildren();
     status.textContent = 'Searching…';
     try {
-      const response = await fetch('/artwork/search.json?' + new URLSearchParams({ q: query }));
+      const response = await fetch('/artwork/search.json?' + new URLSearchParams({ q: query, title: chosen.title }));
       const answer = await response.json();
       if (!response.ok) {
         status.textContent = answer.error || 'TMDB did not answer.';

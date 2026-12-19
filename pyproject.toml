@@ -15,6 +15,7 @@ dependencies = [
     "pyfetchtv @ git+https://github.com/jinxo13/pyfetchtv.git@v0.7.0",
     "aiohttp>=3.10,<4",
     "tzdata>=2024.1",
+    "rapidfuzz==3.14.7",
 ]
 
 [project.scripts]

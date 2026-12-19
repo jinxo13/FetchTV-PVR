@@ -10,6 +10,10 @@ spaces between words ('Dangerman', 'Danger Man') and British spellings ('Neighbo
 with a possessive prefix ("Agatha Christie's Murder On The Orient Express") that matches nothing is looked up
 again without it. When both a show and a movie match, the programme's own details decide: season or episode
 numbers mean a show, a long programme without them a movie.
+
+The search on the artwork page is fuzzy instead (RapidFuzz): TMDB's results are scored 0-100 against the words
+searched for and the likeliest come first, always after the exact matches (strict, then loose). When none is
+close, shorter forms of the title are searched as well.
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
+from rapidfuzz import fuzz
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +54,9 @@ SPELLINGS = {'neighbour': 'neighbor', 'neighbours': 'neighbors', 'neighbourhood'
              'mum': 'mom', 'jewellery': 'jewelry', 'grey': 'gray', 'pyjamas': 'pajamas', 'defence': 'defense',
              'offence': 'offense', 'programme': 'program', 'travelling': 'traveling', 'traveller': 'traveler',
              'travellers': 'travelers'}
+LIKELY_MATCH = 85  # a fuzzy score (0-100) this high needs no searches for shorter forms of the title
+SHORTER_WORDS = (3, 2)  # the shorter forms: the title's first words
+MEDIA_PREFERENCE = 3  # added to the score of a result of the kind the guide's details point to, for ordering
 PREFIX_REST_WORDS = 3  # what is left after a possessive prefix must be this long to be looked up on its own
 REFERENCE = re.compile(r'(?:themoviedb\.org/)?(tv|movie)/(\d+)', re.IGNORECASE)
 
@@ -88,12 +96,55 @@ class Hint:
         return Hint(self.genre or other.genre, self.episodic or other.episodic, max(self.minutes, other.minutes))
 
 
-def loose(title: str) -> str:
-    """A title as compared when nothing matches exactly: no leading 'the', American spelling, no spaces"""
+def loose_words(title: str) -> list[str]:
+    """A title's words as loosely compared: normalised, American spelling, no leading 'the'"""
     words = [SPELLINGS.get(word, word) for word in normalise(title).split()]
     if words[:1] == ['the'] and len(words) > 1:
         words = words[1:]
-    return ''.join(words)
+    return words
+
+
+def loose(title: str) -> str:
+    """A title as compared when nothing matches exactly: no leading 'the', American spelling, no spaces"""
+    return ''.join(loose_words(title))
+
+
+def likeness(query: str, name: str) -> int:
+    """How well a TMDB name fits the words searched for, 0-100: the mean of a plain and a word-set comparison
+    (a short name inside a long guide title still scores well, a longer name with the same words less), or the
+    plain comparison without spaces ('Dangerman', 'Danger Man') if higher"""
+    wanted, other = loose_words(query), loose_words(name)
+    if not wanted or not other:
+        return 0
+    spaced, joined = ' '.join(wanted), ' '.join(other)
+    mixed = (fuzz.ratio(spaced, joined) + fuzz.token_set_ratio(spaced, joined)) / 2
+    return round(max(mixed, fuzz.ratio(''.join(wanted), ''.join(other))))
+
+
+def _exactness(query: str, item: dict) -> int:
+    """2 when a TMDB result's title is the query letter for letter (case, accents and punctuation aside), 1 when
+    equal in the loose comparison, else 0: exact matches always come first in a search"""
+    titles = _titles(item) - {''}
+    if normalise(query) in titles:
+        return 2
+    return 1 if loose(query) in {loose(title) for title in titles} else 0
+
+
+def shorter_queries(title: str) -> list[str]:
+    """Shorter forms of a title to search for as well: without a possessive prefix, before a colon or dash, and
+    its first few words"""
+    text = (title or '').strip()
+    forms = [without_prefix(text) or '', re.split(r':| - ', text, maxsplit=1)[0]]
+    words = text.split()
+    forms += [' '.join(words[:count]) for count in SHORTER_WORDS if len(words) > count]
+    seen = {normalise(text)}
+    shorter = []
+    for form in forms:
+        key = normalise(form)
+        if key and key not in seen:
+            seen.add(key)
+            shorter.append(form.strip())
+    return shorter
 
 
 def without_prefix(title: str) -> str | None:
@@ -271,21 +322,39 @@ class Artwork:
         if self._entries.pop(normalise(title), None) is not None:
             self._save()
 
-    async def search(self, query: str) -> list[dict]:
-        """TMDB's shows and movies for a search on the artwork page, as TMDB ranks them"""
+    async def search(self, query: str, hint: Hint | None = None) -> list[dict]:
+        """TMDB's shows and movies for a search on the artwork page, the likeliest first, each with its score
+        ('match', 0-100). When none is close, shorter forms of the query are searched too."""
+        query = (query or '').strip()
         if not normalise(query):
             return []
-        found = []
-        for item in await self._search(query.strip()):
+        found: dict[str, dict] = {}
+        self._add_results(found, query, await self._search(query))
+        if max((item['match'] for item in found.values()), default=0) < LIKELY_MATCH:
+            for shorter in shorter_queries(query):
+                self._add_results(found, query, await self._search(shorter))
+        kind = (hint or Hint()).media
+        ranked = sorted(found.values(), reverse=True, key=lambda item: (
+            item['_exact'], item['match'] + (MEDIA_PREFERENCE if item['media'] == kind else 0), item['_popularity']))
+        for item in ranked:
+            del item['_exact'], item['_popularity']
+        return ranked
+
+    def _add_results(self, found: dict[str, dict], query: str, results: list[dict]) -> None:
+        for item in results:
             if item.get('media_type') not in ('tv', 'movie') or not isinstance(item.get('id'), int):
                 continue
+            reference = f"{item['media_type']}/{item['id']}"
+            if reference in found:
+                continue
+            name = item.get('name') or item.get('title') or ''
+            original = item.get('original_name') or item.get('original_title') or ''
             poster = item.get('poster_path')
-            found.append({'tmdb': f"{item['media_type']}/{item['id']}", 'media': item['media_type'],
-                          'name': item.get('name') or item.get('title') or '', 'year': _year(item),
-                          'original': item.get('original_name') or item.get('original_title') or '',
-                          'overview': item.get('overview') or '',
-                          'thumbnail': self.thumbnail(poster) if poster else None})
-        return found
+            found[reference] = {'tmdb': reference, 'media': item['media_type'], 'name': name, 'year': _year(item),
+                                'original': original, 'overview': item.get('overview') or '',
+                                'thumbnail': self.thumbnail(poster) if poster else None,
+                                'match': max(likeness(query, name), likeness(query, original) if original else 0),
+                                '_exact': _exactness(query, item), '_popularity': item.get('popularity') or 0}
 
     def thumbnail(self, path: str) -> str | None:
         """The address of a small copy of a TMDB poster, for a browser to load"""

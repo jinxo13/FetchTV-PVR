@@ -86,8 +86,9 @@ NextPVR mode recordings (series episodes included) and guide programmes get one:
 for guide pictures, which it reads when it connects, so restart Jellyfin once after setting the key. A title matches a
 TMDB show or movie of the same name, also allowing for a leading "The", spacing and British spellings. Wrong matches
 can be corrected on the server's Artwork page (`/artwork`, linked from the status page): **Search TMDB** next to a
-title opens a search of TMDB (with the title, or other words) listing shows and movies with their posters; choose
-**Use this** on the right one, or **No picture**. Jellyfin keeps its own copy of a picture, so refresh the
+title opens a search of TMDB (with the title, or other words) listing shows and movies with their posters, exact
+titles first and then the closest matches, each with a match score (fuzzy matching with RapidFuzz); choose **Use
+this** on the right one, or **No picture**. Jellyfin keeps its own copy of a picture, so refresh the
 item's images there after a correction. Titles are sent to TMDB; nothing else is.
 
 ### Plex
