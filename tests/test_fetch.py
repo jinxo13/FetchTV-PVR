@@ -128,6 +128,25 @@ class FetchServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.service.release([booking]), [], 'gone: nothing sent again')
         self.assertEqual(len(self.box.deleted), 2)
 
+    async def test_release_of_a_booking_that_never_started(self):
+        # the next programme, booked ahead: the box cancels it, has no file, and confirms deleting nothing
+        self.box.add_recording(8, '8', future=True)
+        self.box.delete_reply = False
+        booking = Booking(8, '8', 'u', owned=True)
+        self.assertEqual(await self.service.release([booking]), [])
+        self.assertEqual((self.box.cancelled, self.box.deleted), (['8'], [8]))
+        self.assertEqual(await self.service.release([booking]), [], 'gone: nothing sent again')
+        self.assertEqual(self.box.deleted, [8])
+
+    async def test_a_cancelled_recording_that_had_started_waits_for_its_delete(self):
+        self.box.add_recording(9, '9', future=True)
+        self.client.publish(message(MessageTypeIn.RECORD_PROGRAM_START, id=9, program_id='9'))
+        await asyncio.sleep(0.02)
+        self.box.delete_reply = False
+        booking = Booking(9, '9', 'u', owned=True)
+        with patch.object(fetch, 'DELETE_TIMEOUT', 0.1), self.assertLogs('fetchtv_pvr.fetch', 'WARNING'):
+            self.assertEqual(await self.service.release([booking]), [booking])
+
     async def test_release_cancels_and_deletes_only_owned_recordings(self):
         owned = await self.service.book(lineup_channel(), programme())
         users = Booking(77, '9', 'u', owned=False)

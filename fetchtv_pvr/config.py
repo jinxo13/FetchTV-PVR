@@ -76,7 +76,7 @@ class Settings:
     base_url: str | None = None  # e.g. http://192.168.1.10:5004; default: from each request's Host
     data_dir: Path = Path('data')
     tuner_count: int = 2
-    idle_seconds: int = 20
+    idle_seconds: int = 3  # only to cover a player reconnecting at once (Jellyfin does, within 0.1 s)
     friendly_name: str = 'FetchTV PVR'
     terminal_id: str | None = None  # which box, if the account has several
     timezone: str = 'Australia/Sydney'

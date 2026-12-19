@@ -153,7 +153,7 @@ and in `.env`: `TRUSTED_PROXIES=172.16.0.0/12` (Docker's networks, where the pro
 | `DISCOVERY` | `true` | answer HDHomeRun discovery on UDP port 65001 (tuner mode) |
 | `TRUSTED_PROXIES` | | reverse proxies whose `X-Forwarded-Proto`/`-Host` are used, e.g. `172.16.0.0/12` |
 | `TUNER_COUNT` | `2` | channels that can be watched at once |
-| `IDLE_SECONDS` | `20` | how long a channel keeps recording after its last viewer leaves |
+| `IDLE_SECONDS` | `3` | how long a channel keeps recording after its last viewer leaves: only long enough for a player that reconnects at once (Jellyfin does), so the recording ends when watching stops |
 | `TERMINAL_ID` | | which box, if the account has several |
 | `TZ` | `Australia/Sydney` | time zone of the guide's times (e.g. `Australia/Perth`) |
 | `DATA_DIR` | `data` (`/data` in Docker) | `channels.json`, state, the NextPVR id numbers, TMDB matches, the log, and `device-id` (this server's own id for Fetch, made at first start) |

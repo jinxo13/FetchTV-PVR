@@ -100,6 +100,9 @@ class FetchService:
         self.deleted: set[int] = set()  # recordings deleted from here, until the box drops them
         self._active: list[int] | None = None  # the box's running recordings, as last logged
         self._confirmed_deleted: set[int] = set()  # recordings the box said it deleted (pyfetchtv does not mark them)
+        self._started: set[int] = set()  # recordings the box said it started
+        self._never_started: set[int] = set()  # bookings cancelled before they started: the box has nothing to delete
+        self._delete_sent: set[int] = set()  # recordings a delete has been sent for
         self.changed_at = int(time.time())  # when the recordings or series last changed (seconds)
 
     # ---- connection ----
@@ -185,15 +188,25 @@ class FetchService:
             logger.info('Box confirms deleting recordings %s', ids)
             self._confirmed_deleted.update(ids)
         if message.group == MessageType.RECORDING and isinstance(message.message, dict):
-            details = message.message
-            logger.info('Box reports %s for recording %s (programme %s)', message.command.name, details.get('id'),
-                        details.get('program_id'))
-            if message.command in STOPPED and details.get('id') is not None:
-                self.stopped_event(details['id']).set()
+            self._recording_event(message.command, message.message)
         self._log_active()
         for waiter in self._waiters:  # set_result only schedules callbacks: the list does not change here
             if not waiter.future.done() and waiter.predicate(message):
                 waiter.future.set_result(message)
+
+    def _recording_event(self, command: MessageTypeIn, details: dict) -> None:
+        logger.info('Box reports %s for recording %s (programme %s)', command.name, details.get('id'),
+                    details.get('program_id'))
+        if details.get('id') is None:
+            return
+        recording_id = int(details['id'])
+        if command == MessageTypeIn.RECORD_PROGRAM_START:
+            self._started.add(recording_id)
+        elif command == MessageTypeIn.RECORD_PROGRAM_CANCEL and recording_id not in self._started:
+            # a booking for later, such as the next programme: pyfetchtv keeps listing it, but the box made no file
+            self._never_started.add(recording_id)
+        if command in STOPPED:
+            self.stopped_event(recording_id).set()
 
     def _log_active(self) -> None:
         """Log the box's list of running recordings whenever it changes (each takes a tuner's multiplex)"""
@@ -225,12 +238,15 @@ class FetchService:
         return int(recording_id) in {int(i) for i in self.box.recordings.active}
 
     def gone(self, recording_id: int) -> bool:
-        """The box has deleted the recording (said so, or lists it as pending delete or not at all) and is not
-        recording it"""
+        """The box has deleted the recording (said so, or lists it as pending delete or not at all), or it was a
+        booking cancelled before it started that a delete has been sent for (the box confirms deleting nothing, as
+        it made no file), and the box is not recording it"""
         recording_id = int(recording_id)
         recordings = self.box.recordings
         recording = recordings.items.get(recording_id)
-        deleted = (recording_id in self._confirmed_deleted or (recording is not None and recording.pending_delete)
+        deleted = (recording_id in self._confirmed_deleted
+                   or (recording_id in self._never_started and recording_id in self._delete_sent)
+                   or (recording is not None and recording.pending_delete)
                    or (recording is None and recording_id not in recordings.future))
         return deleted and not self.is_recording(recording_id)
 
@@ -314,8 +330,10 @@ class FetchService:
                 logger.info('The box did not report recording %s stopping within %.0f s', booking.recording_id,
                             STOP_TIMEOUT)
         if owned:
-            logger.info('Deleting recordings %s', [b.recording_id for b in owned])
-            await asyncio.to_thread(self.box.delete_recordings, [b.recording_id for b in owned])
+            to_delete = [b.recording_id for b in owned]
+            logger.info('Deleting recordings %s', to_delete)
+            self._delete_sent.update(to_delete)
+            await asyncio.to_thread(self.box.delete_recordings, to_delete)
         left = await self._wait_until_gone(owned)
         done = [b.recording_id for b in owned if b not in left]
         if done:

@@ -17,7 +17,7 @@ class SettingsTests(unittest.TestCase):
     def test_defaults(self):
         settings = Settings.from_env(CREDENTIALS)
         self.assertEqual((settings.port, settings.tuner_count, settings.idle_seconds, settings.base_url),
-                         (5004, 2, 20, None))
+                         (5004, 2, 3, None))
         self.assertEqual(settings.channels_file, Path('data/channels.json'))
         self.assertEqual(settings.state_file, Path('data/state.json'))
 

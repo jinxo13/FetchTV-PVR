@@ -130,6 +130,18 @@ Live TV = record the programme on now and stream the growing file:
   channel for two minutes. The box's `RECORDINGS_UPDATE` carries its active recordings, so a stopped recording
   leaves `recordings.active` with its stop event.
 - Channels on the same multiplex have identical PAT programme lists, which can be used for tuner planning.
+- **Leftover bookings and missed updates (19 Dec 2026).** A booking for a programme that has not started yet
+  (live TV books the next programme two minutes before the current one ends) is answered with `RECORD_PROGRAM_CANCEL`
+  when it is cancelled, while a recording under way gets `RECORD_PROGRAM_STOP`. The box makes no file for such a
+  booking, so a delete of it is answered with a `PENDING_DELETE_RECORDINGS_BY_ID_SUCCESS` that lists nothing;
+  pyfetchtv still lists the booking, and FetchTV-PVR kept sending the delete every 30 s until it learnt to count a
+  booking cancelled before it started as gone once its delete has been sent. After FetchTVWeb's message connection
+  dropped and came back 5 s later, the box's next update (a recording stopping, 24 s after the reconnect) did not
+  reach it, though later ones did, so it showed that recording as still under way while the box was recording
+  nothing; pyfetchtv now asks each box for its whole state and future recordings after a reconnect. Each message
+  names its `sender`: the box's terminal id for the box's own messages, and `<account id>|<client id>` for commands
+  from another app on the account, which every other app receives too. Whether a box's reply names the app that
+  asked is not known, as pyfetchtv reads only the sender and the message.
 
 ## Control API (pyfetchtv) timings
 

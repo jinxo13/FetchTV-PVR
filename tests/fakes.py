@@ -122,8 +122,11 @@ class FakeBox:
         self.cancelled.append(program_id)
         recording = next((r for r in self.recordings.items.values() if str(r.program_id) == str(program_id)), None)
         if recording is not None:  # the box's update carries its active recordings, without this one now
+            started = recording.id in self.recordings.active
             self.recordings.active[:] = [i for i in self.recordings.active if i != recording.id]
-            stop = message(MessageTypeIn.RECORD_PROGRAM_CANCEL, id=recording.id, program_id=program_id)
+            # like the box: STOP for a recording under way, CANCEL for one booked for later
+            command = MessageTypeIn.RECORD_PROGRAM_STOP if started else MessageTypeIn.RECORD_PROGRAM_CANCEL
+            stop = message(command, id=recording.id, program_id=program_id)
             threading.Timer(0.01, self.publish, args=(stop,)).start()
 
     def delete_recordings(self, ids):
