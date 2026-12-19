@@ -248,7 +248,8 @@ class ApiTests(AioHTTPTestCase):
         self.assertEqual(settings['nextPVRVersion'], nextpvr.API_VERSION)
         self.assertTrue(settings['showNewInGuide'])
         self.assertEqual(await self.call('setting.get', key='/Settings/General/ArtworkFromSchedulesDirect'),
-                         {'stat': 'ok', 'value': ''})
+                         {'stat': 'ok', 'value': 'false'})  # no TMDB artwork here
+        self.assertEqual(await self.call('setting.get', key='/Settings/General/Other'), {'stat': 'ok', 'value': ''})
 
     # ---- channels and guide ----
     async def test_channels(self):

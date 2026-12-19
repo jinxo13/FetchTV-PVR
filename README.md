@@ -82,7 +82,9 @@ Fetch's guide has no programme pictures, so they can come from [TMDB](https://ww
 account, request an API key (Settings → API) and set `TMDB_API_KEY` in `.env` (the API key or the API read access
 token). A title is looked up the first time a client asks for its picture; matches and pictures are kept in
 `data/artwork/`. News and sport get no picture. In tuner mode the XMLTV guide gives each programme a picture; in
-NextPVR mode recordings get one, and guide programmes too if the plugin's episode image setting is on. Wrong matches
+NextPVR mode recordings (series episodes included) and guide programmes get one: the server tells the plugin to ask
+for guide pictures, which it reads when it connects, so restart Jellyfin once after setting the key. A title matches a
+TMDB show or movie of the same name, also allowing for a leading "The", spacing and British spellings. Wrong matches
 can be corrected on the server's Artwork page (`/artwork`, linked from the status page): paste the address of the
 right show or movie on themoviedb.org, or choose no picture. Jellyfin keeps its own copy of a picture, so refresh the
 item's images there after a correction. Titles are sent to TMDB; nothing else is.

@@ -5,8 +5,11 @@ asks for its picture. The match (or the lack of one) and the images are kept in 
 user can correct a match from the /artwork page: a correction is kept for good.
 
 Matching is strict: a TMDB show or movie whose title is the programme's title, letter for letter once case,
-accents and punctuation are set aside. When both a show and a movie match, the programme's own details decide:
-season or episode numbers mean a show, a long programme without them a movie.
+accents and punctuation are set aside. Failing that, a looser comparison also sets aside a leading 'The', the
+spaces between words ('Dangerman', 'Danger Man') and British spellings ('Neighbourhood', 'Neighborhood'). A title
+with a possessive prefix ("Agatha Christie's Murder On The Orient Express") that matches nothing is looked up
+again without it. When both a show and a movie match, the programme's own details decide: season or episode
+numbers mean a show, a long programme without them a movie.
 """
 from __future__ import annotations
 
@@ -33,6 +36,17 @@ MOVIE_MINUTES = 75  # a programme this long without season or episode numbers is
 NOT_FOUND_RETRY_SECONDS = 30 * 86400  # look again for a title TMDB did not have
 ERROR_RETRY_SECONDS = 3600  # after TMDB failed to answer, do not ask about that title again for this long
 LOOKUPS_AT_ONCE = 4
+MATCHER = 2  # raised when matching improves: titles not found by an older matcher are looked up again
+# British spellings TMDB usually has in American form; both sides of a comparison are spelt the American way
+SPELLINGS = {'neighbour': 'neighbor', 'neighbours': 'neighbors', 'neighbourhood': 'neighborhood',
+             'colour': 'color', 'colours': 'colors', 'favourite': 'favorite', 'favourites': 'favorites',
+             'honour': 'honor', 'harbour': 'harbor', 'behaviour': 'behavior', 'humour': 'humor',
+             'flavour': 'flavor', 'flavours': 'flavors', 'labour': 'labor', 'armour': 'armor', 'rumour': 'rumor',
+             'rumours': 'rumors', 'parlour': 'parlor', 'centre': 'center', 'theatre': 'theater', 'metre': 'meter',
+             'mum': 'mom', 'jewellery': 'jewelry', 'grey': 'gray', 'pyjamas': 'pajamas', 'defence': 'defense',
+             'offence': 'offense', 'programme': 'program', 'travelling': 'traveling', 'traveller': 'traveler',
+             'travellers': 'travelers'}
+PREFIX_REST_WORDS = 3  # what is left after a possessive prefix must be this long to be looked up on its own
 REFERENCE = re.compile(r'(?:themoviedb\.org/)?(tv|movie)/(\d+)', re.IGNORECASE)
 
 
@@ -71,6 +85,24 @@ class Hint:
         return Hint(self.genre or other.genre, self.episodic or other.episodic, max(self.minutes, other.minutes))
 
 
+def loose(title: str) -> str:
+    """A title as compared when nothing matches exactly: no leading 'the', American spelling, no spaces"""
+    words = [SPELLINGS.get(word, word) for word in normalise(title).split()]
+    if words[:1] == ['the'] and len(words) > 1:
+        words = words[1:]
+    return ''.join(words)
+
+
+def without_prefix(title: str) -> str | None:
+    """'Murder On The Orient Express' from "Agatha Christie's Murder On The Orient Express", if long enough"""
+    text = (title or '').strip().replace('\u2019', "'")
+    mark = text.find("'s ")
+    if mark <= 0 or ':' in text[:mark] or "'" in text[:mark]:
+        return None
+    rest = text[mark + 3:].strip()
+    return rest if len(normalise(rest).split()) >= PREFIX_REST_WORDS else None
+
+
 def parse_reference(text: str) -> tuple[str, int] | None:
     """('tv' or 'movie', id) from a TMDB link (https://www.themoviedb.org/tv/1234-name) or 'tv/1234'"""
     match = REFERENCE.search(text or '')
@@ -87,8 +119,14 @@ def _titles(item: dict) -> set[str]:
 
 def choose(title: str, results: list[dict], hint: Hint) -> dict | None:
     """The search result that is this title: exact matches only, the hinted kind first, then the most popular"""
+    shows = [r for r in results if r.get('media_type') in ('tv', 'movie')]
     wanted = normalise(title)
-    matches = [r for r in results if r.get('media_type') in ('tv', 'movie') and wanted in _titles(r)]
+    if not wanted:
+        return None
+    matches = [r for r in shows if wanted in _titles(r)]
+    if not matches:
+        wanted = loose(title)
+        matches = [r for r in shows if wanted in {loose(t) for t in _titles(r)}]
     if not matches:
         return None
     kind = hint.media
@@ -173,7 +211,8 @@ class Artwork:
     async def _match(self, key: str, title: str, hint: Hint) -> dict | None:
         entry = self._entries.get(key)
         if entry is not None and (entry.get('tmdb') or entry.get('source') == 'user'
-                                  or self._clock() - entry.get('checked', 0) < NOT_FOUND_RETRY_SECONDS):
+                                  or (self._clock() - entry.get('checked', 0) < NOT_FOUND_RETRY_SECONDS
+                                      and entry.get('matcher', 1) >= MATCHER)):
             return entry
         if self._clock() - self._failed.get(key, -ERROR_RETRY_SECONDS) < ERROR_RETRY_SECONDS:
             return entry
@@ -182,6 +221,9 @@ class Artwork:
                 return self._entries.get(key)
             try:
                 found = choose(title, await self._search(title), hint)
+                shorter = None if found else without_prefix(title)
+                if shorter:
+                    found = choose(shorter, await self._search(shorter), hint)
             except ArtworkError as error:
                 logger.info('Could not look up %s on TMDB: %s', title, error)
                 self._failed[key] = self._clock()
@@ -193,7 +235,7 @@ class Artwork:
             return self._entries[key]
 
     def _entry(self, title: str, item: dict | None, source: str, media: str | None = None) -> dict:
-        entry = {'title': title, 'source': source, 'checked': int(self._clock()), 'tmdb': None}
+        entry = {'title': title, 'source': source, 'checked': int(self._clock()), 'tmdb': None, 'matcher': MATCHER}
         if item:
             media = media or item.get('media_type')
             entry.update(tmdb=f"{media}/{item['id']}", name=item.get('name') or item.get('title') or '',

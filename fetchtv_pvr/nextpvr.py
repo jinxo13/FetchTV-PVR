@@ -364,7 +364,12 @@ def setting_list(_api, _request, _query) -> web.Response:
               time=time.strftime('%Y-%m-%dT%H:%M:%S'), timeEpoch=int(time.time()))
 
 
-def setting_get(_api, _request, _query) -> web.Response:
+def setting_get(_api, request: web.Request, query) -> web.Response:
+    """Only the setting the plugin acts on: with TMDB artwork on, it then asks for guide programmes' pictures too"""
+    from fetchtv_pvr.web import ARTWORK  # web imports this module to add its routes
+
+    if query.get('key', '').rsplit('/', 1)[-1] == 'ArtworkFromSchedulesDirect':
+        return ok(value='true' if request.app.get(ARTWORK) is not None else 'false')
     return ok(value='')
 
 
@@ -383,8 +388,9 @@ async def channel_show_artwork(_api, request: web.Request, query) -> web.StreamR
     """A show's picture by its name (the plugin asks for recordings, and for the guide if set to): from TMDB"""
     from fetchtv_pvr.web import send_artwork  # web imports this module to add its routes
 
-    kind = 'landscape' if query.get('prefer') == 'landscape' else 'poster'
-    return await send_artwork(request, query.get('name', ''), kind)
+    if query.get('prefer') == 'landscape':  # recordings: a show without a wide picture still gets its poster
+        return await send_artwork(request, query.get('name', ''), 'landscape', fallback='poster')
+    return await send_artwork(request, query.get('name', ''), 'poster')
 
 
 def channel_listings(api: NextPvr, _request, query) -> web.Response:

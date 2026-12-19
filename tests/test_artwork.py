@@ -8,6 +8,7 @@ from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
 from fetchtv_pvr.artwork import (ERROR_RETRY_SECONDS, NOT_FOUND_RETRY_SECONDS, Artwork, ArtworkError, Hint, choose,
+                                 loose, without_prefix,
                                  guide_hints, normalise, parse_reference, tmdb_link)
 from fetchtv_pvr.config import Settings
 from fetchtv_pvr.guide import Guide
@@ -96,6 +97,30 @@ class MatchingTests(unittest.TestCase):
         self.assertIsNone(choose('Kath & Kim', results, Hint()))
         self.assertEqual(choose('kath and kim', [*results, result('tv', 3, 'Kath & Kim')], Hint())['id'], 3)
 
+    def test_loose_comparison(self):
+        self.assertEqual(loose("Daniel Tiger's Neighbourhood"), loose("Daniel Tiger's Neighborhood"))
+        self.assertEqual(loose('Big Fat Quiz Of The Year'), loose('The Big Fat Quiz of the Year'))
+        self.assertEqual(loose('Dangerman'), loose('Danger Man'))
+        self.assertEqual(loose('The'), 'the')
+        self.assertNotEqual(loose('Four Corners'), loose('For Corners'))
+
+    def test_choose_falls_back_to_the_loose_comparison(self):
+        exact = result('tv', 1, 'Danger Man')
+        self.assertEqual(choose('Dangerman', [exact], Hint())['id'], 1)
+        results = [result('tv', 2, 'The Office', popularity=99), result('tv', 3, 'Office', popularity=1)]
+        self.assertEqual(choose('Office', results, Hint())['id'], 3)  # an exact match beats a loose one
+        self.assertIsNone(choose('', [result('tv', 4, '')], Hint()))
+
+    def test_without_prefix(self):
+        self.assertEqual(without_prefix("Agatha Christie's Murder On The Orient Express"),
+                         'Murder On The Orient Express')
+        self.assertEqual(without_prefix("Agatha Christie\u2019s Murder On The Orient Express"),
+                         'Murder On The Orient Express')
+        self.assertIsNone(without_prefix("Dan Snow's Greatest Discoveries"))  # too short to stand alone
+        self.assertIsNone(without_prefix('Bluey'))
+        self.assertIsNone(without_prefix("Doctor Who: The Doctor's Wife Returns Again"))  # not a prefix
+        self.assertIsNone(without_prefix(''))
+
     def test_choose_follows_the_hint_then_pictures_then_popularity(self):
         results = [result('tv', 1, 'Rocketman', popularity=50), result('movie', 2, 'Rocketman', popularity=5)]
         self.assertEqual(choose('Rocketman', results, Hint(minutes=120))['id'], 2)
@@ -175,6 +200,19 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
         self.tmdb.results['Nothing Like It'] = [result('movie', 9, 'Nothing Like It')]
         self.assertIsNotNone(await self.art.image('Nothing Like It', 'poster'))
         self.assertEqual(len(self.tmdb.searches), 2)
+
+    async def test_a_possessive_prefix_is_tried_without(self):
+        self.tmdb.results['Murder On The Orient Express'] = [result('movie', 392044, 'Murder on the Orient Express')]
+        self.assertIsNotNone(await self.art.image("Agatha Christie's Murder On The Orient Express", 'poster'))
+        self.assertEqual(self.tmdb.searches, ["Agatha Christie's Murder On The Orient Express",
+                                              'Murder On The Orient Express'])
+
+    async def test_titles_an_older_matcher_missed_are_looked_up_again(self):
+        self.assertIsNone(await self.art.image('Dangerman', 'poster'))
+        self.art.entry('Dangerman').pop('matcher')
+        self.tmdb.results['Dangerman'] = [result('tv', 5, 'Danger Man')]
+        self.assertIsNotNone(await self.art.image('Dangerman', 'poster'))
+        self.assertEqual(self.tmdb.searches, ['Dangerman', 'Dangerman'])
 
     async def test_a_match_without_that_picture(self):
         self.tmdb.results['Plain'] = [result('tv', 3, 'Plain', backdrop=None)]
@@ -261,7 +299,8 @@ class ArtworkWebTests(AioHTTPTestCase):
                                       'NEXTPVR_PIN': '1234', 'TMDB_API_KEY': KEY, 'DATA_DIR': self.folder.name})
         from fetchtv_pvr.ids import IdMap
         from fetchtv_pvr.nextpvr import NextPvr, Sessions
-        api = NextPvr(settings, fetch, StubLive(), [lineup_channel()], ids=IdMap(None), sessions=Sessions('1234'))
+        self.sessions = Sessions('1234')
+        api = NextPvr(settings, fetch, StubLive(), [lineup_channel()], ids=IdMap(None), sessions=self.sessions)
         return create_app(settings, fetch, StubLive(), [lineup_channel()], api, self.art)
 
     async def asyncTearDown(self):
@@ -285,6 +324,21 @@ class ArtworkWebTests(AioHTTPTestCase):
         self.assertEqual((await self.client.get('/artwork/poster')).status, 404)
         self.assertEqual((await self.client.get('/artwork/banner', params={'title': 'x'})).status, 404)
         self.assertEqual(self.tmdb.searches, ['Body Of Lies'])
+
+    async def test_a_recording_without_a_wide_picture_gets_its_poster(self):
+        self.tmdb.results['Plain'] = [result('tv', 3, 'Plain', backdrop=None)]
+        response = await self.client.get('/service', params={'method': 'channel.show.artwork', 'prefer': 'landscape',
+                                                             'name': 'Plain'})
+        self.assertEqual(await response.read(), b'JPEGp.jpg')
+        self.assertEqual((await self.client.get('/artwork/landscape', params={'title': 'Plain'})).status, 404)
+
+    async def test_the_plugin_is_told_to_ask_for_guide_pictures(self):
+        from fetchtv_pvr.nextpvr import md5_hex
+        sid, salt = self.sessions.initiate('jellyfin', '127.0.0.1')
+        self.sessions.login(sid, md5_hex(f':{md5_hex("1234")}:{salt}'), '127.0.0.1')
+        response = await self.client.get('/service', params={
+            'method': 'setting.get', 'key': '/Settings/General/ArtworkFromSchedulesDirect', 'sid': sid})
+        self.assertEqual((await response.json())['value'], 'true')
 
     async def test_guide_icons(self):
         body = await (await self.client.get('/guide.xml')).text()

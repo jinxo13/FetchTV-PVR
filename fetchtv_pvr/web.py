@@ -252,12 +252,15 @@ def _hints(app: web.Application) -> dict[str, Hint]:
     return cache['hints']
 
 
-async def send_artwork(request: web.Request, title: str, kind: str) -> web.StreamResponse:
-    """The picture of a show or movie: 'poster' (portrait) or 'landscape'"""
+async def send_artwork(request: web.Request, title: str, kind: str, fallback: str | None = None) -> web.StreamResponse:
+    """The picture of a show or movie: 'poster' (portrait) or 'landscape', or the fallback kind if it has none"""
     artwork = request.app.get(ARTWORK)
     if artwork is None or not title:
         raise web.HTTPNotFound()
-    file = await artwork.image(title, kind, _hints(request.app).get(normalise(title)))
+    hint = _hints(request.app).get(normalise(title))
+    file = await artwork.image(title, kind, hint)
+    if file is None and fallback:
+        file = await artwork.image(title, fallback, hint)
     if file is None:
         raise web.HTTPNotFound()
     return web.FileResponse(file, headers={'Cache-Control': 'max-age=86400'})

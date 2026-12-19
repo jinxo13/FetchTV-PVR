@@ -138,7 +138,13 @@ Live TV = record the programme on now and stream the growing file:
   Pictures come from TMDB instead (`fetchtv_pvr/artwork.py`). Jellyfin's NextPVR plugin always asks for a
   recording's picture with `channel.show.artwork&prefer=landscape&name=<title>`, and for guide programmes only with
   its `GetEpisodeImage` setting on (poster, plus a landscape backdrop; a listing's `deferredartwork` URL replaces
-  the backdrop). Jellyfin's XMLTV reader takes a programme's `<icon src>`.
+  the backdrop). The plugin sets `GetEpisodeImage` itself at each session start from the backend's
+  `setting.get&key=/Settings/General/ArtworkFromSchedulesDirect` ("true" turns it on), so the server answers "true"
+  when TMDB artwork is configured. Jellyfin's XMLTV reader takes a programme's `<icon src>`. In a first test about
+  60% of guide titles matched TMDB exactly; misses were mostly infomercials, filler and local specials, plus
+  spelling and naming differences (British spellings, a leading "The", "Name's Show" prefixes, run-together words)
+  that the looser second comparison now covers. Some spin-offs have no TMDB entry of their own (a season of the
+  parent show): those need a correction.
 - ~~No channel numbers~~ (corrected 17 Dec 2026): each `dvbChannels` entry in the box's `I_AM_ALIVE` data has
   `number` (the channel number the box shows, which is not always the broadcast channel number) and
   `source.dvb.triplet` = `original_network_id:transport_stream_id:service_id`.
