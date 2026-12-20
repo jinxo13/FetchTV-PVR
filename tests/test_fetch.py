@@ -186,6 +186,14 @@ class FetchServiceTests(unittest.IsolatedAsyncioTestCase):
                                  'Box reports RECORD_PROGRAM_START for recording 8 (programme 6)',
                                  'Box confirms deleting recordings [3]', 'Box is recording nothing'])
 
+    async def test_release_allows_ten_seconds_for_stop_confirmation(self):
+        self.box.add_recording(8, '8', future=True)
+        booking = Booking(8, '8', 'u', owned=True)
+        with patch.object(asyncio, 'wait_for', wraps=asyncio.wait_for) as wait:
+            self.assertTrue(await self.service._stop_all([booking]))
+        self.assertEqual(wait.await_args.args[1], 10)
+        self.assertTrue(self.service.stopped_event(8).is_set())
+
     async def test_a_stop_the_box_does_not_report_is_logged(self):
         self.box.add_recording(5, 5, future=False)
         with patch.object(fetch, 'STOP_TIMEOUT', 0.05), self.assertLogs('fetchtv_pvr.fetch', 'INFO') as logs:
