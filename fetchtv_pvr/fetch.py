@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Callable
 
 from pyfetchtv.api.const.message_types import MessageType, MessageTypeIn
@@ -66,6 +66,28 @@ class Booking:
     owned: bool
 
 
+@dataclass(frozen=True)
+class PendingBooking:
+    """A live request saved before sending, until its recording is tracked or the request is refused."""
+    program_id: str
+    channel_id: str
+    terminal_id: str
+    requested: int
+    until: int
+    excluded: list[int]
+    recording_id: int | None = None
+
+    def matches(self, recording) -> bool:
+        if (str(recording.program_id) != self.program_id or str(recording.channel_id) != self.channel_id
+                or recording.id in self.excluded):
+            return False
+        if self.recording_id is not None:
+            return recording.id == self.recording_id
+        # With no acknowledgement, only accept a new recording created near the send.
+        # The box clock can lag this host by a few seconds.
+        return self.requested - 5000 <= recording.created <= self.requested + 60_000
+
+
 def device_id(settings: Settings) -> str:
     """This server's device id for Fetch, made the first time and kept in the data folder. Its own id keeps Fetch
     from taking it for another app on the same account (pyfetchtv's default is the same for all)."""
@@ -104,6 +126,7 @@ class FetchService:
         self._stopped: dict[int, asyncio.Event] = {}
         self._booking_lock = asyncio.Lock()
         self._guide: Guide | None = None
+        self.on_keep: Callable[[int], None] | None = None
         self._kept: set[int] = set()  # recordings the user asked for: release() never removes them
         self.deleted: set[int] = set()  # recordings deleted from here, until the box drops them
         self._deleted_at: dict[int, float] = {}  # when each was sent (monotonic)
@@ -199,7 +222,8 @@ class FetchService:
             self._confirmed_deleted.update(ids)
         if message.group == MessageType.RECORDING and isinstance(message.message, dict):
             self._recording_event(message.command, message.message)
-        if message.command == MessageTypeIn.BOX_FOUND:
+        # The first announcement can arrive while start() is still selecting a box.
+        if message.command == MessageTypeIn.BOX_FOUND and self._box is not None:
             self._check_deletes()
         self._log_active()
         for waiter in self._waiters:  # set_result only schedules callbacks: the list does not change here
@@ -277,16 +301,19 @@ class FetchService:
                    or (recording is None and recording_id not in recordings.future))
         return deleted and not self.is_recording(recording_id)
 
-    async def late_recording(self, program_id: str) -> int | None:
-        """A recording of a programme that the box took after all, once a booking went unconfirmed: one it lists
-        that is not deleted and not the user's"""
-        await asyncio.to_thread(self.box.refresh_future_recordings, BOOK_TIMEOUT)
+    def pending_match(self, request: PendingBooking) -> int | None:
+        """Never adopt an ambiguous match or a recording the user chose to keep."""
+        if request.terminal_id != self.box.terminal_id:
+            return None
         recordings = self.box.recordings
-        for recording in list(recordings.future.values()) + list(recordings.items.values()):
-            if (str(recording.program_id) == str(program_id) and recording.id not in self._kept
-                    and not self.gone(recording.id)):
-                return recording.id
-        return None
+        candidates = {**recordings.future, **recordings.items}
+        matches = [r.id for r in candidates.values()
+                   if r.id not in self._kept and request.matches(r) and not self.gone(r.id)]
+        return matches[0] if len(matches) == 1 else None
+
+    async def late_recording(self, request: PendingBooking) -> int | None:
+        await asyncio.to_thread(self.box.refresh_future_recordings, BOOK_TIMEOUT)
+        return self.pending_match(request)
 
     async def _send(self, what: str, command: Callable[..., bool], *args) -> None:
         """Send a command to the box (on a thread); NotSent if it could not be sent"""
@@ -298,7 +325,7 @@ class FetchService:
         drops it otherwise)"""
         try:
             await self._send(what, command, *args)
-        except NotSent:
+        except (NotSent, asyncio.CancelledError):
             self._waiters.remove(waiter)
             raise
 
@@ -325,10 +352,11 @@ class FetchService:
         return None
 
     async def book(self, channel: LineupChannel, programme: Program, lead_minutes: int = DEFAULT_LEAD_MINUTES,
-                   lag_minutes: int = DEFAULT_LAG_MINUTES) -> Booking:
+                   lag_minutes: int = DEFAULT_LAG_MINUTES, *,
+                   pending: Callable[[PendingBooking], None] | None = None) -> Booking:
         """Record a programme (reusing the box's own recording of it if there is one)"""
         async with self._booking_lock:  # failures do not say which booking failed, so book one at a time
-            await asyncio.to_thread(self.box.refresh_future_recordings, BOOK_TIMEOUT)
+            refreshed = await asyncio.to_thread(self.box.refresh_future_recordings, BOOK_TIMEOUT)
             existing = self._existing(programme)
             if existing is not None:
                 logger.info('Using the existing recording %s of %s', existing, programme.title)
@@ -338,32 +366,21 @@ class FetchService:
                 return Booking(existing, str(programme.program_id), url, owned=False)
             program_id = str(programme.program_id)
 
-            def answered(message: SubscriberMessage) -> bool:
-                if message.command == MessageTypeIn.RECORD_PROGRAM_FAILURE:
-                    return True
-                return (message.command in BOOKED and message.group == MessageType.RECORDING
-                        and str(message.message.get('program_id')) == program_id)
-
-            waiter = self._waiter(answered)
+            params = RecordProgramParameters(channel_id=channel.channel_id, epg_program_id=programme.epg_program_id,
+                                             program_id=programme.program_id, lead_time_min=lead_minutes,
+                                             lag_time_min=lag_minutes)
+            request = None
+            if pending:
+                if not refreshed:
+                    raise NotSent('Could not verify the schedule before live booking')
+                excluded = [r.id for r in self.box.recordings.items.values() if str(r.program_id) == program_id]
+                request = PendingBooking(program_id, str(channel.channel_id), self.box.terminal_id, now_ms(),
+                                         programme.end + lag_minutes * 60_000, excluded)
+                pending(request)
             asked = time.monotonic()
-            logger.info('Asking the box to record %s on %s (programme %s)', programme.title, channel.name, program_id)
-            params = RecordProgramParameters(channel.channel_id, programme.epg_program_id, programme.program_id,
-                                             lead_minutes, lag_minutes)
-            await self._send_awaited(waiter, f'record {programme.title}', self.box.record_program, params)
-            reply = await self._wait(waiter, BOOK_TIMEOUT)
-            if reply is not None and reply.command == MessageTypeIn.RECORD_PROGRAM_FAILURE:
-                raise BookingFailed(f'The box refused to record {programme.title} on {channel.name} '
-                                    f'({time.monotonic() - asked:.1f} s)')
-            if reply is not None:
-                recording_id = int(reply.message['id'])
-            else:
-                # Booking the next episode of a tagged series is not always confirmed: check the schedule
-                await asyncio.to_thread(self.box.refresh_future_recordings, BOOK_TIMEOUT)
-                recording_id = next((r.id for r in self.box.recordings.future.values()
-                                     if str(r.program_id) == program_id), None)
-                if recording_id is None:
-                    raise BookingUnconfirmed(f'The box did not confirm recording {programme.title} '
-                                             f'({time.monotonic() - asked:.1f} s)')
+            recording_id = await self._request_booking(channel, programme, params, request)
+            if pending and request:
+                pending(replace(request, recording_id=recording_id))
             url = await self._recording_url(recording_id)
             if url is None:  # LiveManager looks out for it, and removes it once the box lists it
                 raise BookingUnconfirmed(f'The box did not list recording {recording_id} of {programme.title} '
@@ -371,6 +388,38 @@ class FetchService:
             logger.info('Recording %s on %s (recording %s, %.1f s)', programme.title, channel.name, recording_id,
                         time.monotonic() - asked)
             return Booking(recording_id, program_id, url, owned=True)
+
+    async def _request_booking(self, channel, programme, params, request: PendingBooking | None) -> int:
+        program_id = str(programme.program_id)
+
+        def answered(message: SubscriberMessage) -> bool:
+            if message.command == MessageTypeIn.RECORD_PROGRAM_FAILURE:
+                return True
+            return (message.command in BOOKED and message.group == MessageType.RECORDING
+                    and str(message.message.get('program_id')) == program_id)
+
+        waiter = self._waiter(answered)
+        asked = time.monotonic()
+        logger.info('Asking the box to record %s on %s (programme %s)', programme.title, channel.name, program_id)
+        await self._send_awaited(waiter, f'record {programme.title}', self.box.record_program, params)
+        reply = await self._wait(waiter, BOOK_TIMEOUT)
+        if reply is not None:
+            if reply.command == MessageTypeIn.RECORD_PROGRAM_FAILURE:
+                raise BookingFailed(f'The box refused to record {programme.title} on {channel.name} '
+                                    f'({time.monotonic() - asked:.1f} s)')
+            return int(reply.message['id'])
+        # A tagged series can appear in the schedule without a success event.
+        await asyncio.to_thread(self.box.refresh_future_recordings, BOOK_TIMEOUT)
+        if request:
+            match = self.pending_match(request)
+            if match is None:
+                raise BookingUnconfirmed(f'No matching live booking for {programme.title}')
+            return match
+        for recording in self.box.recordings.future.values():
+            if str(recording.program_id) == program_id:
+                return recording.id
+        raise BookingUnconfirmed(f'The box did not confirm recording {programme.title} '
+                                 f'({time.monotonic() - asked:.1f} s)')
 
     async def release(self, bookings: list[Booking]) -> list[Booking]:
         """Cancel and delete recordings this service made. Returns those the box has not confirmed deleting: a
@@ -433,6 +482,8 @@ class FetchService:
     def keep(self, recording_id: int) -> None:
         """Never release this recording: the user asked for it (live TV may have made it first)"""
         self._kept.add(int(recording_id))
+        if self.on_keep:
+            self.on_keep(int(recording_id))
 
     async def schedule(self, channel: LineupChannel, programme: Program, lead_minutes: int = DEFAULT_LEAD_MINUTES,
                        lag_minutes: int = DEFAULT_LAG_MINUTES) -> int:

@@ -219,7 +219,11 @@ class FakeFetch:
     def guide(self):
         return self._guide
 
-    async def book(self, channel, programme):
+    async def book(self, channel, programme, *, pending=None):
+        from fetchtv_pvr.fetch import PendingBooking, now_ms
+        if pending:
+            pending(PendingBooking(str(programme.program_id), channel.channel_id, TERMINAL_ID, now_ms(),
+                                   programme.end + 300_000, []))
         if self.fail_next:
             self.fail_next -= 1
             from fetchtv_pvr.fetch import BookingFailed
@@ -241,8 +245,11 @@ class FakeFetch:
         self.released.extend(b.recording_id for b in bookings if b.owned)
         return [b for b in bookings if b.owned and b.recording_id in self.not_deleting]
 
-    async def late_recording(self, program_id):
-        return self.late.get(str(program_id))
+    def pending_match(self, request):
+        return self.late.get(request.program_id)
+
+    async def late_recording(self, request):
+        return self.pending_match(request)
 
     def stopped_event(self, recording_id):
         return self._stopped.setdefault(int(recording_id), asyncio.Event())

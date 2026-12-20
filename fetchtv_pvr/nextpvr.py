@@ -282,7 +282,8 @@ class NextPvr:
         found.update(box.future)
         shown = []
         for recording in found.values():
-            if recording.id in hidden or recording.pending_delete:
+            # A cancelled pre-booking can stay in the box cache past its scheduled start.
+            if recording.id in hidden or recording.pending_delete or self.fetch.gone(recording.id):
                 continue
             if recording.id not in box.future and (recording.record_start or 0) > now:
                 continue  # a cancelled booking

@@ -17,6 +17,12 @@ next one and joins the two recordings on the broadcaster's clock (PCR), so viewi
 Viewers of the same channel share one recording. When the last viewer leaves, the recordings it made are
 cancelled and deleted after `IDLE_SECONDS`. It never changes what is on the TV.
 
+Before sending a live booking, the server saves the request in `data/state.json`. If the last viewer leaves
+during a programme change, cleanup waits for the in-flight request. Unconfirmed requests are checked against
+the box on exit, at startup and during periodic cleanup. Without a confirmed recording ID, recovery requires
+a unique new recording for the same box, channel and programme created close to the request time.
+Keep the data directory across restarts.
+
 The box's control connection drops now and then, and a cancel or delete sent while it is down is lost without an
 error. A live TV recording therefore stays on the server's list (and in `data/state.json`) until the box confirms
 deleting it; one it has not confirmed is cancelled and deleted again every 30 seconds, and the status page lists it.
@@ -65,6 +71,11 @@ each media server: adding both to one Jellyfin shows every channel twice. Plex o
 4. Open `http://<host>:5004/` for the status page. Media servers on the same network find the tuner by themselves
    (HDHomeRun discovery on UDP port 65001); otherwise add `http://<host>:5004` as an HDHomeRun tuner. Add
    `http://<host>:5004/guide.xml` as an XMLTV guide.
+
+To test a local pyfetchtv build, put one `pyfetchtv-*.whl` in `local-wheels/` and rebuild.
+Docker installs that wheel over the PyPI version, even when their version numbers match.
+The wheel is ignored by Git and stays in effect on subsequent local builds, including
+`--no-cache` builds. Move it out of the directory and rebuild to return to PyPI.
 
 The Compose file uses host networking, because discovery is a UDP broadcast that Docker's bridge network does not
 pass to containers. Without discovery (`DISCOVERY=false`), host networking is not needed: replace

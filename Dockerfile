@@ -22,6 +22,12 @@ RUN pip install --no-cache-dir --no-deps /tmp/wheels/*.whl \
     && rm -rf /tmp/wheels \
     && useradd --system --uid 1000 --no-create-home --home-dir /nonexistent fetchtv \
     && mkdir /data && chown fetchtv /data
+# A locally built pyfetchtv wheel takes precedence, including fixes with the same version.
+RUN --mount=type=bind,source=local-wheels,target=/local-wheels \
+    set -- /local-wheels/pyfetchtv-*.whl; \
+    if [ -f "$1" ]; then \
+        test "$#" -eq 1 && python -m pip install --no-index --no-deps --force-reinstall "$1" && python -m pip check; \
+    fi
 USER fetchtv
 VOLUME /data
 EXPOSE 5004

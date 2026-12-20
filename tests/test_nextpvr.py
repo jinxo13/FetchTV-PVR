@@ -325,6 +325,14 @@ class ApiTests(AioHTTPTestCase):
         self.assertEqual((await self.call('channel.listings', channel_id=1))['msg'], 'The guide has not loaded yet')
 
     # ---- recordings ----
+    async def test_cancelled_live_prebooking_does_not_reappear_as_failed(self):
+        self.add(501, 2, future=True, size=0, record_start=now_ms() + HOUR)
+        self.box_fake.delete_reply = False  # no file was ever made
+        self.assertEqual(await self.service.release([fetch.Booking(501, '2', '', owned=True)]), [])
+        self.box_fake.recordings.future.pop(501)
+        self.box_fake.recordings.items[501].record_start = now_ms() - 1
+        self.assertEqual((await self.call('recording.list'))['recordings'], [])
+
     async def test_recording_list_and_filters(self):
         self.add(101, 1, future=False, name='Ready', season='2', episode='5', episode_title='Five')
         self.add(102, 2, future=True, name='Pending')

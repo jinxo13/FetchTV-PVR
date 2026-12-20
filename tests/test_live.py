@@ -10,7 +10,7 @@ from aiohttp.test_utils import TestServer
 
 from fetchtv_pvr import live
 from fetchtv_pvr.guide import Guide
-from fetchtv_pvr.fetch import Booking, BookingFailed, FetchError, now_ms
+from fetchtv_pvr.fetch import Booking, BookingFailed, FetchError, PendingBooking, now_ms
 from fetchtv_pvr.live import LiveError, LiveManager, NoProgramme, StartPoints, TunersBusy, Viewer, first_pat_offset
 from fetchtv_pvr.ts import PACKET_SIZE, Pat, iter_packets, packet_pid, read_pcr
 from tests.fakes import FakeFetch, epg, lineup_channel, row
@@ -273,8 +273,8 @@ class ManagerTests(LiveTestCase):
         order: list[str] = []
         book, release = self.fetch.book, self.fetch.release
 
-        async def booking(channel, programme):
-            result = await book(channel, programme)
+        async def booking(channel, programme, **kwargs):
+            result = await book(channel, programme, **kwargs)
             order.append(f'book {result.recording_id}')
             return result
 
@@ -407,6 +407,66 @@ class ManagerTests(LiveTestCase):
         users = Booking(5, '7', 'u', owned=False)
         self.assertIs(self.manager.claim(users), users, "the user's own recording stays theirs")
 
+    async def test_exit_while_next_booking_is_in_flight(self):
+        self.fetch._guide = two_programme_guide(now_ms() + MINUTE)
+        sent, confirm = asyncio.Event(), asyncio.Event()
+        real_book = self.fetch.book
+
+        async def delayed(channel, programme, **kwargs):
+            booking = await real_book(channel, programme, **kwargs)
+            if booking.program_id == '2':
+                sent.set()
+                await confirm.wait()
+            return booking
+
+        self.fetch.book = delayed
+        channel, _ = await self.manager.watch(lineup_channel())
+        await asyncio.wait_for(sent.wait(), 2)
+        stopping = asyncio.create_task(self.manager.stop(channel))
+        try:
+            await asyncio.sleep(0.05)
+            self.assertFalse(stopping.done())
+            state = json.loads(self.state_file.read_text())
+            self.assertEqual([item['program_id'] for item in state['pending']], ['2'])
+        finally:
+            confirm.set()
+            await asyncio.wait_for(stopping, 2)
+        self.assertCountEqual(self.fetch.released, [1, 2])
+        self.assertEqual(json.loads(self.state_file.read_text()), {'recordings': [], 'pending': []})
+
+    async def test_unconfirmed_next_booking_found_on_exit(self):
+        channel, _ = await self.manager.watch(lineup_channel())
+        self.fetch.unconfirmed_next = 1
+        following = self.fetch.guide().programmes(500001)[1]
+        with self.assertRaises(BookingFailed):
+            await channel._book(following)
+        self.fetch.late['2'] = 77
+        await self.manager.stop(channel)
+        self.assertEqual(self.fetch.released, [1, 77])
+        self.assertEqual(json.loads(self.state_file.read_text())['pending'], [])
+
+    async def test_unconfirmed_request_survives_restart_and_is_reconciled(self):
+        self.fetch.unconfirmed_next = 1
+        with self.assertRaises(BookingFailed):
+            await self.manager.watch(lineup_channel())
+        self.fetch.late['1'] = 54
+        restarted = LiveManager(self.fetch, 2, 0, self.state_file)
+        await restarted.open()
+        await restarted.close()
+        self.assertEqual(self.fetch.released, [54])
+        self.assertEqual(json.loads(self.state_file.read_text())['pending'], [])
+
+    async def test_rejected_request_does_not_leave_an_intent(self):
+        self.fetch.fail_next = 1
+        with self.assertRaises(BookingFailed):
+            await self.manager.watch(lineup_channel())
+        self.assertEqual(json.loads(self.state_file.read_text())['pending'], [])
+
+    async def test_kept_live_recording_not_released_on_restart(self):
+        self.manager.track(Booking(47, '2', 'u', owned=True))
+        self.fetch.on_keep(47)
+        self.assertEqual(self.saved(), [])
+
     async def test_a_booking_the_box_takes_late_is_removed(self):
         self.fetch.unconfirmed_next = 1
         with self.assertRaises(BookingFailed):
@@ -422,7 +482,7 @@ class ManagerTests(LiveTestCase):
         self.assertEqual(self.fetch.released, [77], 'looked for once only')
 
     async def test_a_late_booking_is_looked_for_until_its_programme_ends(self):
-        self.manager._late['3'] = now_ms() - 1
+        self.manager._late['3'] = PendingBooking('3', 'x', 'box', 0, now_ms() - 1, [])
         self.fetch.late['3'] = 77
         await self.manager.sweep()
         self.assertEqual((self.fetch.released, self.manager._late), ([], {}))
@@ -434,7 +494,7 @@ class ManagerTests(LiveTestCase):
         program_id = str(self.fetch.guide().at(500001, now_ms()).program_id)
         channel, _ = await self.manager.watch(lineup_channel())  # booked properly this time: recording 1
         self.assertEqual(self.manager._late, {}, 'booked: no longer looked for')
-        self.manager._late[program_id] = now_ms() + 60_000
+        self.manager._late[program_id] = PendingBooking(program_id, 'x', 'box', 0, now_ms() + 60_000, [])
         self.fetch.late[program_id] = 1
         await self.manager.sweep()
         self.assertEqual((self.fetch.released, self.manager._late), ([], {}))

@@ -126,13 +126,48 @@ class FetchServiceTests(unittest.IsolatedAsyncioTestCase):
             await self.service.book(lineup_channel(), programme())
 
     async def test_a_late_recording_is_one_not_deleted_and_not_the_users(self):
-        self.assertIsNone(await self.service.late_recording('5'))
-        self.box.add_recording(90, 5, future=False, pending_delete=True)
-        self.box.add_recording(91, 5, future=True)
+        request = fetch.PendingBooking('5', '50000001', TERMINAL_ID, 10000, 50000, [])
+        self.assertIsNone(await self.service.late_recording(request))
+        self.box.add_recording(90, 5, created=10000, future=False, pending_delete=True)
+        self.box.add_recording(91, 5, created=10000, future=True)
         self.service.keep(91)
-        self.assertIsNone(await self.service.late_recording('5'))
-        self.box.add_recording(92, 5, future=True)
-        self.assertEqual(await self.service.late_recording('5'), 92)
+        self.assertIsNone(await self.service.late_recording(request))
+        self.box.add_recording(92, 5, created=10000, future=True)
+        self.assertEqual(await self.service.late_recording(request), 92)
+
+    async def test_pending_is_saved_before_send_then_confirmed_before_listing(self):
+        journal = []
+
+        def reply(params):
+            self.assertEqual(len(journal), 1)
+            self.assertIsNone(journal[0].recording_id)
+            return self.box.reply_success(params)
+
+        self.box.reply = reply
+        booking = await self.service.book(lineup_channel(), programme(), pending=journal.append)
+        self.assertEqual(journal[-1].recording_id, booking.recording_id)
+        self.assertEqual(journal[0].program_id, '5')
+
+    async def test_pending_does_not_claim_other_recordings(self):
+        request = fetch.PendingBooking('5', '50000001', TERMINAL_ID, 10000, 100000, [20])
+        self.box.add_recording(20, 5, created=10000)
+        self.box.add_recording(21, 5, created=10000, channel_id='other')
+        self.box.add_recording(22, 5, created=90000)
+        self.box.add_recording(23, 5, created=2000)
+        self.assertIsNone(self.service.pending_match(request))
+        self.box.add_recording(24, 5, created=9000)
+        self.assertEqual(self.service.pending_match(request), 24)
+        self.box.add_recording(25, 5, created=9000)
+        self.assertIsNone(self.service.pending_match(request))
+        self.box.terminal_id = 'other'
+        self.assertIsNone(self.service.pending_match(request))
+
+    async def test_existing_recording_creates_no_pending_request(self):
+        self.box.add_recording(44, 5)
+        journal = []
+        result = await self.service.book(lineup_channel(), programme(), pending=journal.append)
+        self.assertFalse(result.owned)
+        self.assertEqual(journal, [])
 
     async def test_the_box_messages_and_its_running_recordings_are_logged(self):
         with self.assertLogs('fetchtv_pvr.fetch', 'INFO') as logs:
@@ -336,6 +371,12 @@ class StartTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(fetch, 'BOX_TIMEOUT', 0.2), patch.object(fetch, 'GUIDE_TIMEOUT', 0.2):
             await service.start()
         return service
+
+    def test_box_found_before_box_selection(self):
+        service = FetchService(SETTINGS)
+        with patch.object(service, '_check_deletes', wraps=service._check_deletes) as check:
+            service._dispatch(message(MessageTypeIn.BOX_FOUND, MessageType.BOX))
+            check.assert_not_called()
 
     async def test_login_failure(self):
         with self.assertRaisesRegex(FetchError, 'login failed'):
