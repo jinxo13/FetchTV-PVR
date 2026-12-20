@@ -58,7 +58,8 @@ each media server: adding both to one Jellyfin shows every channel twice. Plex o
    from PyPI; build with `--no-cache` to take a newer release):
 
    ```sh
-   docker compose up -d --build
+   docker compose build --build-arg FETCHTV_PVR_VERSION="$(git describe --tags --match 'v[0-9]*' 2>/dev/null || true)"
+   docker compose up -d
    ```
 
 4. Open `http://<host>:5004/` for the status page. Media servers on the same network find the tuner by themselves
@@ -218,6 +219,15 @@ ignored. The status page lists the ids in use; `data/scan-report.txt` lists the 
 | `/artwork/poster?title=…`, `/artwork/landscape?title=…`, `/artwork` | show and movie pictures from TMDB, and the page to correct matches (with `TMDB_API_KEY`) |
 | `/`, `/status.json`, `/health` | status (the Info tab of the web page, which also has Artwork and Logs tabs) |
 | `/logs` | the end of the log, newest first, chosen by level (errors, warnings), kind of event (bookings, the box's reports, connection, live TV, NextPVR, artwork) and text |
+
+## Release version
+
+The wheel, web interface and startup log use the Git release tag. For example,
+`v1.1.0` gives `1.1.0`, and one commit later the version looks like
+`1.1.0.post1+g97aa28c`. The build command above and `./restart.sh` pass the
+Git version into Docker. For a source copy without Git or archive metadata,
+supply the release tag as `--build-arg FETCHTV_PVR_VERSION=v1.1.0` when building.
+Without version information the fallback is `0.0.0+unknown`.
 
 ## Development
 

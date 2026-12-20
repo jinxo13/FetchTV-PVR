@@ -35,7 +35,8 @@ which is git-ignored; read it too if it exists.
 python -m unittest discover -s tests -t .                             # tests (after pip install -e .)
 ruff check fetchtv_pvr tests                                          # lint (config in pyproject.toml)
 coverage run -m unittest discover -s tests -t . && coverage xml && tools/sonar_scan.sh   # Sonar
-docker compose up -d --build                                          # deploy (port 5004)
+docker compose build --build-arg FETCHTV_PVR_VERSION="$(git describe --tags --match 'v[0-9]*' 2>/dev/null || true)"
+docker compose up -d                                          # deploy (port 5004)
 ```
 
 ## Related repos (local checkouts under `~/git`)

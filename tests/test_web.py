@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 from aiohttp.test_utils import AioHTTPTestCase
 
+from fetchtv_pvr import __version__, _release_version
 from fetchtv_pvr.config import Settings
 from fetchtv_pvr.fetch import BookingFailed
 from fetchtv_pvr.guide import Guide
@@ -13,6 +14,13 @@ from tests.fakes import TERMINAL_ID, epg, lineup_channel, row
 
 SETTINGS = Settings.from_env({'ACTIVATION_CODE': 'c', 'PIN': 'p', 'TZ': 'UTC'})
 FAR_FUTURE = 10 ** 13
+
+
+class VersionTests(unittest.TestCase):
+    def test_release_version(self):
+        self.assertEqual(_release_version('v1.2.3'), '1.2.3')
+        self.assertEqual(_release_version('v1.2.3-4-gabc1234'), '1.2.3.post4+gabc1234')
+        self.assertEqual(_release_version('invalid'), '0.0.0+unknown')
 
 
 class StubFetch:
@@ -134,7 +142,7 @@ class WebTests(AioHTTPTestCase):
         self.assertIn('Lounge &lt;1&gt;', page)
         self.assertIn('Seven &amp; Co', page)
         self.assertNotIn('.m3u', page)  # no play or stream links
-        self.assertRegex(page, r'<h1>[^<]* <small class="version">v\d+\.\d+\.\d+</small></h1>')
+        self.assertIn(f'<small class="version">v{__version__}</small></h1>', page)
         self.assertIn('<a href="/" aria-current="page">Info</a><a href="/logs">Logs</a></nav>', page)
         self.assertEqual((await self.client.get('/playlist.m3u')).status, 404)
         self.assertIn("default-src 'none'", response.headers['Content-Security-Policy'])
