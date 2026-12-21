@@ -291,7 +291,10 @@ class UserRecordingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_release_leaves_a_recording_the_user_asked_for(self):
         live = await self.service.book(lineup_channel(), programme())  # live TV made it first
+        refreshes = self.box.refreshes
         self.assertEqual(await self.service.schedule(lineup_channel(), programme()), live.recording_id)
+        self.assertEqual(self.box.refreshes, refreshes)
+        self.assertEqual(len(self.box.booked), 1)
         await self.service.release([live])
         self.assertEqual((self.box.cancelled, self.box.deleted), ([], []))
 

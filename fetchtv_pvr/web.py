@@ -178,7 +178,12 @@ async def send_live(request: web.Request, channel: LineupChannel) -> web.StreamR
         async for chunk in viewer.chunks():
             await response.write(chunk)
     except ConnectionResetError:
-        logger.debug('Viewer of %s went away', channel.name)
+        logger.info('Client closed live connection on %s', channel.name)
+    except asyncio.CancelledError:
+        logger.info('Live request cancelled on %s', channel.name)
+        raise
+    else:
+        logger.info('PVR ended viewer stream on %s', channel.name)
     finally:
         live.remove_viewer(viewer)
         logger.info('Viewer of %s disconnected (%d watching)', channel.name, live.viewer_count)

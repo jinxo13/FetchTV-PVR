@@ -20,7 +20,7 @@ from pyfetchtv.api.json_objects.epg import Program
 from fetchtv_pvr.fetch import (Booking, BookingFailed, BookingUnconfirmed, FetchService, NotSent, PendingBooking,
                                now_ms)
 from fetchtv_pvr.lineup import LineupChannel
-from fetchtv_pvr.playback import BoxStream, box_range
+from fetchtv_pvr.playback import CONTENT_RANGE, BoxStream, box_range
 from fetchtv_pvr.ts import (PACKET_SIZE, PAT_PID, ContinuityRestamper, DataStreamFilter, PacketAligner, Pat,
                             PatRewriter, PcrJoiner, packet_pid, parse_pmt, random_access,
                             single_service_pmt_pid, video_pid)
@@ -31,6 +31,9 @@ CHUNK_SIZE = 64 * 1024
 VIEWER_QUEUE_CHUNKS = 256  # about 16 MB per viewer before a slow viewer is dropped
 PLAYABLE_TIMEOUT = 15.0  # a new recording's URL returns 404 for 0.5-4 s; one the box never records stays 404
 READ_TIMEOUT = 30.0
+EDGE_STEP = 2048 * PACKET_SIZE
+EDGE_PROBE_SECONDS = 0.35
+SAVE_GRACE_SECONDS = 60
 NEXT_LEAD_MS = 120_000  # book the next programme this long before it starts
 STOP_RACE_SECONDS = 3.0  # the end of a file and the box's stop event can arrive in either order
 STOPPED_DRAIN_SECONDS = 2.0  # once a recording has stopped, wait this long for its last data
@@ -248,6 +251,45 @@ async def _next_chunk(content: aiohttp.StreamReader, stopped: asyncio.Event) -> 
             task.cancel()
 
 
+async def _written(http: aiohttp.ClientSession, url: str, offset: int) -> bool:
+    """Beyond the written end Fetch returns 206 but trickles only null packets."""
+    headers, _ = box_range(offset)
+    try:
+        async with http.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=EDGE_PROBE_SECONDS)) as response:
+            if response.status in (404, 416):
+                return False
+            if response.status != 206:
+                raise LiveError(f'Cannot seek live recording: HTTP {response.status}')
+            reported = CONTENT_RANGE.fullmatch(response.headers.get('Content-Range', ''))
+            if reported and int(reported[1]) != offset:
+                raise LiveError('Incorrect recording range')
+            stream = BoxStream()
+            while chunk := await response.content.read(4096):
+                if stream.feed(chunk):
+                    return True
+    except TimeoutError:
+        return False
+    except aiohttp.ClientError as error:
+        raise LiveError('Could not probe live recording') from error
+    return False
+
+
+async def _live_offset(http: aiohttp.ClientSession, url: str) -> int:
+    """Find the last readable block. The advertised file length is a 4 TiB placeholder."""
+    low, high = 0, 16
+    while await _written(http, url, high * EDGE_STEP):
+        low, high = high, high * 2
+        if high * EDGE_STEP >= 2 ** 42:
+            raise LiveError('No end found for live recording')
+    while high - low > 1:
+        middle = (low + high) // 2
+        if await _written(http, url, middle * EDGE_STEP):
+            low = middle
+        else:
+            high = middle
+    return low * EDGE_STEP
+
+
 class LiveChannel:
     def __init__(self, manager: LiveManager, channel: LineupChannel):
         self.channel = channel
@@ -261,6 +303,7 @@ class LiveChannel:
         self.started_at = time.time()
         self.bytes_sent = 0
         self._starts = StartPoints()
+        self.saved_until = 0.0
 
     @property
     def viewer_count(self) -> int:
@@ -294,7 +337,7 @@ class LiveChannel:
         viewer.close()
         self._viewers.discard(viewer)
         if not self._viewers and self._idle_timer is None:
-            delay = self._manager.idle_seconds
+            delay = max(self._manager.idle_seconds, self.saved_until - time.monotonic())
             self._idle_timer = asyncio.get_running_loop().call_later(
                 delay, lambda: self._manager.background(self._manager.stop(self)))
 
@@ -354,11 +397,13 @@ class LiveChannel:
     async def _run(self, programme: Program, booking: Booking) -> None:
         output = _Output(PatRewriter(self.channel.service_id), PcrJoiner(), ContinuityRestamper())
         next_task: asyncio.Task | None = None
+        joining_live = not booking.owned
         try:
             while True:
                 self.programme = programme
                 next_task = asyncio.create_task(self._book_next(programme))
-                await self._stream(booking, output)
+                await self._stream(booking, output, joining_live)
+                joining_live = False
                 try:
                     programme, next_booking = await asyncio.wait_for(next_task, NEXT_BOOKING_GRACE)
                 except TimeoutError:
@@ -378,8 +423,8 @@ class LiveChannel:
                 next_task.cancel()
                 await asyncio.gather(next_task, return_exceptions=True)
 
-    async def _stream(self, booking: Booking, output: _Output) -> None:
-        """Send a recording from the start until it has stopped and been read to the end"""
+    async def _stream(self, booking: Booking, output: _Output, joining_live: bool) -> None:
+        """Only seek on initial tune. Programme joins need the overlap from the start."""
         aligner = PacketAligner()
         first = True
 
@@ -393,8 +438,10 @@ class LiveChannel:
             if packets:
                 self._publish(output.process(packets))
 
-        offset = 0
         asked = time.monotonic()
+        offset = await _live_offset(self._manager.http, booking.url) if joining_live else 0
+        if joining_live:
+            logger.info('Joining live recording %s at byte %d', booking.recording_id, offset)
         playable_deadline = asked + PLAYABLE_TIMEOUT
         stopped = self._fetch.stopped_event(booking.recording_id)
         while True:
@@ -607,6 +654,11 @@ class LiveManager:
 
     def _keep_recording(self, recording_id: int) -> None:
         """A live recording saved by the user must survive a restart too."""
+        for live in self._channels.values():
+            if live._bookings and live._bookings[0].recording_id == recording_id:
+                # The player can close its HTTP connection after Record. Keep its
+                # current reader warm for a reconnect, still evictable by _free_tuners.
+                live.saved_until = time.monotonic() + SAVE_GRACE_SECONDS
         self._unreleased.pop(recording_id, None)
         self._owned.pop(recording_id, None)
         for key, request in self._late.copy().items():

@@ -184,6 +184,13 @@ def _int(value, default: int = 0) -> int:
         return default
 
 
+def _series_padding_minutes(value) -> int:
+    """Fetch reports series padding scaled by 1000, while NextPVR uses whole minutes."""
+    minutes = max(0, _int(value))
+    # Some series data already uses the minute values sent when booking.
+    return minutes // 1000 if minutes >= 1000 else minutes
+
+
 def _number(value) -> int | None:
     """A season or episode number from Fetch ('' or text when unknown)"""
     number = _int(str(value).strip(), 0) if value not in (None, '') else 0
@@ -330,8 +337,9 @@ class NextPvr:
         return {'id': self.ids.number('recurring', series.series_link), 'type': 2, 'name': series.name,
                 'channelId': self.channel_id_for(series.channel_id),
                 'channel': series.channel_name or '', 'period': 'All episodes on this channel',
-                'keep': _int(series.episodes_to_keep), 'prePadding': _int(series.lead_time),
-                'postPadding': _int(series.lag_time), 'epgTitle': series.name, 'directoryId': '', 'days': None,
+                'keep': _int(series.episodes_to_keep), 'prePadding': _series_padding_minutes(series.lead_time),
+                'postPadding': _series_padding_minutes(series.lag_time), 'epgTitle': series.name,
+                'directoryId': '', 'days': None,
                 'enabled': True, 'onlyNewEpisodes': False, 'startTimeTicks': 0, 'endTimeTicks': 0}
 
     def series_program_id(self, series_link: str) -> str:

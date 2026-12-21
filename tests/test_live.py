@@ -104,6 +104,31 @@ class LiveTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class StreamTests(LiveTestCase):
+    async def test_saved_channel_stays_warm_for_player_reconnect(self):
+        self.box.files[1] = gop(0)
+        self.box.hold_open.add(1)
+        channel, viewer = await self.manager.watch(lineup_channel())
+        await collect(viewer, len(gop(0)))
+        self.fetch.on_keep(1)
+        self.assertFalse(viewer.closed)
+        self.assertNotIn(1, self.manager.temporary_ids)
+        channel.remove_viewer(viewer)
+        await asyncio.sleep(0.05)  # normal idle timeout is zero in these tests
+        same, second = await self.manager.watch(lineup_channel())
+        self.assertIs(same, channel)
+        self.assertEqual(await collect(second, len(gop(0))), gop(0))
+        self.assertEqual(len(self.box.requests), 1)
+
+    async def test_cold_tune_skips_old_footage_and_null_packets_beyond_end(self):
+        with patch.object(live, 'EDGE_STEP', 6 * PACKET_SIZE):
+            self.box.files[1] = gop(0) * 39 + gop(1)
+            existing = Booking(1, '1', self.box.url(1), owned=False)
+            with patch.object(self.fetch, 'book', return_value=existing):
+                _, viewer = await self.manager.watch(lineup_channel())
+                self.assertEqual(await collect(viewer, len(gop(1))), gop(1))
+            self.assertEqual(self.box.requests[-1], (1, f'bytes={39 * len(gop(0))}-'))
+            self.assertNotIn((1, 'bytes=0-'), self.box.requests)
+
     async def test_viewer_gets_the_rewritten_stream_from_a_pat(self):
         self.box.not_found[1] = 2
         self.box.files[1] = stream_of(packet(515, b'before'), pat_packet(MULTIPLEX_PAT), packet(515, b'video'))

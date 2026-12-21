@@ -488,10 +488,15 @@ class FetchService:
     async def schedule(self, channel: LineupChannel, programme: Program, lead_minutes: int = DEFAULT_LEAD_MINUTES,
                        lag_minutes: int = DEFAULT_LAG_MINUTES) -> int:
         """Record a programme for the user; returns the recording id"""
-        booking = await self.book(channel, programme, lead_minutes, lag_minutes)
-        self.keep(booking.recording_id)
+        # Promote an active recording synchronously, before a player reconnect can
+        # trigger idle cleanup. No schedule refresh or new DLNA lookup is needed.
+        recording_id = self._existing(programme)
+        if recording_id is None or not self.is_recording(recording_id):
+            booking = await self.book(channel, programme, lead_minutes, lag_minutes)
+            recording_id = booking.recording_id
+        self.keep(recording_id)
         self.changed_at = int(time.time())
-        return booking.recording_id
+        return recording_id
 
     async def _stop(self, recording) -> None:
         """Cancel a scheduled or running recording and wait (briefly) for the box to confirm"""

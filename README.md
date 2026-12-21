@@ -36,6 +36,11 @@ Recordings are made per multiplex: the box has 3 tuners and up to 6 recordings. 
 how many channels can be watched at once, leaving a tuner for the box's own scheduled recordings. Your own
 recordings are never cancelled or deleted: if the programme is already being recorded, that recording is used.
 
+Pressing Record in NextPVR mode keeps the live recording from when tuning began. The reader stays available
+for up to a minute after saving if the player reconnects, unless another channel needs the tuner. A fresh live
+tune into an ongoing recording probes for the latest written data. Opening the recording itself still supports
+playback from the beginning and seeking.
+
 See [docs/findings.md](docs/findings.md) for the testing behind this.
 
 ## Two ways to use it

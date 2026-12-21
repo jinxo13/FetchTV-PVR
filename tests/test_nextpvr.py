@@ -15,9 +15,11 @@ from fetchtv_pvr.artwork import Facts
 from fetchtv_pvr.config import Settings
 from fetchtv_pvr.fetch import FetchService, now_ms
 from fetchtv_pvr.ids import IdMap
+from fetchtv_pvr.live import LiveManager
 from fetchtv_pvr.nextpvr import NextPvr, Sessions
 from fetchtv_pvr.web import create_app
 from tests.fakes import FakeClient, epg, lineup_channel, row, series_tag
+from tests.test_live import FakeBoxServer, collect, gop
 from tests.test_playback import FakeBox, recording
 
 PIN = '4321'
@@ -406,6 +408,32 @@ class ApiTests(AioHTTPTestCase):
         self.assertEqual(await self.call('recording.lastupdated', ignore_resume='true'),
                          {'stat': 'ok', 'last_update': 1234})
 
+    async def test_record_inside_player_keeps_stream_and_recording(self):
+        await self.call('channel.list')
+        event = await self.event_id('Now')
+        server = FakeBoxServer()
+        await server.server.start_server()
+        self.addAsyncCleanup(server.server.close)
+        manager = LiveManager(self.service, 2, 0, Path(self.folder.name) / 'state.json')
+        await manager.open()
+        self.addAsyncCleanup(manager.close)
+        self.api.live = manager
+        recording_id = self.box_fake.next_id + 1
+        server.hold_open.add(recording_id)
+        server.files[recording_id] = gop(0)
+        with patch.object(self.service, '_recording_url', return_value=server.url(recording_id)):
+            channel, viewer = await manager.watch(self.channels[0])
+            await collect(viewer, len(gop(0)))
+            result = await self.call('recording.save', event_id=event, pre_padding=0, post_padding=0)
+        self.assertEqual(result['stat'], 'ok')
+        self.assertEqual(self.api.ids.key('recording', result['id']), str(recording_id))
+        self.assertEqual(len(self.box_fake.booked), 1)
+        self.assertFalse(viewer.closed)
+        channel._publish(gop(1))
+        self.assertEqual(await collect(viewer, len(gop(1))), gop(1))
+        await manager.stop(channel)
+        self.assertEqual((self.box_fake.cancelled, self.box_fake.deleted), ([], []))
+
     async def test_schedule_a_programme(self):
         await self.call('channel.list')
         answer = await self.call('recording.save', event_id=await self.event_id('Later'), pre_padding=2,
@@ -458,6 +486,15 @@ class ApiTests(AioHTTPTestCase):
         self.assertEqual(len((await self.call('recording.list'))['recordings']), 1)
 
     # ---- series ----
+    async def test_series_padding_in_minutes(self):
+        for lead, lag, expected in [(3000, 5000, (3, 5)), ('1000', 12000, (1, 12)),
+                                    (3, 5, (3, 5)), (None, 0, (0, 0))]:
+            with self.subTest(lead=lead, lag=lag):
+                self.box_fake.recordings.series[:] = [series_tag('S9', lead_time=lead, lag_time=lag)]
+                item, = (await self.call('recording.recurring.list'))['recurrings']
+                self.assertEqual((item['prePadding'], item['postPadding']), expected)
+                self.assertIsNone(item['days'])
+
     async def test_series(self):
         await self.call('channel.list')
         answer = await self.call('recording.recurring.save', event_id=await self.event_id('Later'),
